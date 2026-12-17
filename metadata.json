@@ -1,0 +1,6 @@
+{
+  "name": "Ладья Анализ — Шахматная студия",
+  "description": "Русскоязычный шахматный симулятор, двухпроходный анализатор Stockfish с 12-уровневой классификацией ходов, профилированием стиля игрока и адаптивными ботами.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

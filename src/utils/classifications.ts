@@ -1,0 +1,1081 @@
+import { Chess } from 'chess.js';
+import { EngineLine, EvaluatedMove, MoveClass, MoveClassMeta } from '../types/chess';
+
+export const MOVE_CLASS_META: Record<MoveClass, MoveClassMeta> = {
+  true_brilliant: {
+    id: 'true_brilliant',
+    label: 'Истинный бриллиант',
+    shortDesc: 'Многоходовая скрытая жертва или комбинация без альтернатив',
+    symbol: '!!+',
+    color: '#00E5FF',
+    bgSoft: 'rgba(0, 229, 255, 0.16)',
+    order: 1,
+  },
+  brilliant: {
+    id: 'brilliant',
+    label: 'Бриллиантовый',
+    shortDesc: 'Обоснованная жертва материала с тактической компенсацией',
+    symbol: '!!',
+    color: '#22D3EE',
+    bgSoft: 'rgba(34, 211, 238, 0.15)',
+    order: 2,
+  },
+  tactical_shot: {
+    id: 'tactical_shot',
+    label: 'Тактический удар',
+    shortDesc: 'Вилка, двойное нападение, связка или вскрытый удар без жертвы',
+    symbol: '⚡',
+    color: '#38BDF8',
+    bgSoft: 'rgba(56, 189, 248, 0.15)',
+    order: 3,
+  },
+  quiet_move: {
+    id: 'quiet_move',
+    label: 'Тихий ход',
+    shortDesc: 'Сильный неочевидный ход без шаха и взятия, отсекающий альтернативы',
+    symbol: '◈',
+    color: '#A78BFA',
+    bgSoft: 'rgba(167, 139, 250, 0.15)',
+    order: 4,
+  },
+  great: {
+    id: 'great',
+    label: 'Сильный',
+    shortDesc: 'Единственный или критический ход, сохраняющий позицию или перевес',
+    symbol: '!',
+    color: '#60A5FA',
+    bgSoft: 'rgba(96, 165, 250, 0.16)',
+    order: 5,
+  },
+  best: {
+    id: 'best',
+    label: 'Лучший',
+    shortDesc: 'Первая линия движка',
+    symbol: '★',
+    color: '#34D399',
+    bgSoft: 'rgba(52, 211, 153, 0.15)',
+    order: 6,
+  },
+  theory: {
+    id: 'theory',
+    label: 'Теория',
+    shortDesc: 'Дебютный книжный ход из базы теории',
+    symbol: '📖',
+    color: '#C084FC',
+    bgSoft: 'rgba(192, 132, 252, 0.14)',
+    order: 7,
+  },
+  solid: {
+    id: 'solid',
+    label: 'Крепкий',
+    shortDesc: '2–3-я линия движка с надёжным удержанием оценки',
+    symbol: '◆',
+    color: '#86EFAC',
+    bgSoft: 'rgba(134, 239, 172, 0.13)',
+    order: 8,
+  },
+  good: {
+    id: 'good',
+    label: 'Хороший',
+    shortDesc: 'Практичный ход между крепким и неточностью',
+    symbol: '✓',
+    color: '#A3E635',
+    bgSoft: 'rgba(163, 230, 53, 0.13)',
+    order: 9,
+  },
+  inaccuracy: {
+    id: 'inaccuracy',
+    label: 'Неточность',
+    shortDesc: 'Небольшое ухудшение позиции или уступка инициативы',
+    symbol: '?!',
+    color: '#FBBF24',
+    bgSoft: 'rgba(251, 191, 36, 0.16)',
+    order: 10,
+  },
+  mistake: {
+    id: 'mistake',
+    label: 'Ошибка',
+    shortDesc: 'Заметная потеря преимущества или ухудшение позиции',
+    symbol: '?',
+    color: '#FB923C',
+    bgSoft: 'rgba(251, 146, 60, 0.17)',
+    order: 11,
+  },
+  blunder: {
+    id: 'blunder',
+    label: 'Зевок',
+    shortDesc: 'Грубая ошибка, резко меняющая исход партии',
+    symbol: '??',
+    color: '#F87171',
+    bgSoft: 'rgba(248, 113, 113, 0.18)',
+    order: 12,
+  },
+  missed_opportunity: {
+    id: 'missed_opportunity',
+    label: 'Упущенная возможность',
+    shortDesc: 'Упущен сильный тактический удар или заметное усиление позиции',
+    symbol: '◐',
+    color: '#FACC15',
+    bgSoft: 'rgba(250, 204, 21, 0.16)',
+    order: 13,
+  },
+  missed_win: {
+    id: 'missed_win',
+    label: 'Упущенная победа',
+    shortDesc: 'В выигранной позиции упущен решающий путь к победе',
+    symbol: '⊘',
+    color: '#EF4444',
+    bgSoft: 'rgba(239, 68, 68, 0.18)',
+    order: 14,
+  },
+};
+
+export const ORDERED_MOVE_CLASSES: MoveClass[] = (
+  Object.keys(MOVE_CLASS_META) as MoveClass[]
+).sort((a, b) => MOVE_CLASS_META[a].order - MOVE_CLASS_META[b].order);
+
+/**
+ * Chess.com-style logistic Win% conversion from White's centipawn perspective.
+ * Returns 0..100 for White.
+ */
+export function cpToWhiteWinProb(cp: number, mate: number | null): number {
+  if (mate !== null) {
+    if (mate > 0) return 100;
+    if (mate < 0) return 0;
+  }
+  const clamped = Math.max(-1500, Math.min(1500, cp));
+  const raw = 50 + 50 * (2 / (1 + Math.exp(-0.00368208 * clamped)) - 1);
+  return Math.max(0, Math.min(100, raw));
+}
+
+export function getMoverWinProb(cpWhite: number, mateWhite: number | null, color: 'w' | 'b'): number {
+  const whiteProb = cpToWhiteWinProb(cpWhite, mateWhite);
+  return color === 'w' ? whiteProb : 100 - whiteProb;
+}
+
+/**
+ * Converts Expected Points Lost (EPL) per move to Chess.com-like move accuracy 0..100.
+ */
+export function moveAccuracyFromWinLoss(winProbLoss: number): number {
+  const loss = Math.max(0, winProbLoss);
+  const acc = 103.1668 * Math.exp(-0.04354 * loss) - 3.1669;
+  return Math.max(0, Math.min(100, acc));
+}
+
+const PIECE_VALUE: Record<string, number> = {
+  p: 1,
+  n: 3,
+  b: 3.1,
+  r: 5,
+  q: 9,
+  k: 0,
+};
+
+export function materialBalance(fen: string, perspective: 'w' | 'b'): number {
+  const boardPart = fen.split(' ')[0];
+  let score = 0;
+  for (const ch of boardPart) {
+    const lower = ch.toLowerCase();
+    if (PIECE_VALUE[lower] !== undefined) {
+      const val = PIECE_VALUE[lower];
+      const isWhite = ch === ch.toUpperCase();
+      score += (isWhite ? 1 : -1) * val;
+    }
+  }
+  return perspective === 'w' ? score : -score;
+}
+
+/**
+ * Minimax Static Exchange Evaluation (SEE) on `sq` from `chessPos.turn()`'s viewpoint.
+ * Returns how much net material (in pawns) the side to move wins by initiating captures on `sq`.
+ */
+function seeOnSquare(chessPos: Chess, sq: string, depth = 0): number {
+  if (depth >= 8) return 0;
+  const captures = chessPos
+    .moves({ verbose: true })
+    .filter((m) => m.to === sq && Boolean(m.captured));
+  if (captures.length === 0) return 0;
+
+  const attackerOrder = (piece: string) =>
+    piece === 'k' ? 100 : PIECE_VALUE[piece] ?? 1;
+  captures.sort((a, b) => attackerOrder(a.piece) - attackerOrder(b.piece));
+
+  const bestCap = captures[0];
+  const capturedVal = PIECE_VALUE[bestCap.captured!] ?? 0;
+  const promoBonus = bestCap.promotion ? (PIECE_VALUE[bestCap.promotion] ?? 9) - 1 : 0;
+
+  const nextPos = new Chess(chessPos.fen());
+  const played = nextPos.move({
+    from: bestCap.from,
+    to: bestCap.to,
+    promotion: bestCap.promotion,
+  });
+  if (!played) return 0;
+
+  const replyGain = seeOnSquare(nextPos, sq, depth + 1);
+  return Math.max(0, capturedVal + promoBonus - replyGain);
+}
+
+/**
+ * Computes human position complexity (0..100) from engine Multi-PV spread & tactical tension.
+ */
+export function computePositionComplexity(fenBefore: string, lines: EngineLine[], color: 'w' | 'b'): number {
+  const chess = new Chess(fenBefore);
+  const legalCount = chess.moves().length;
+  const inCheck = chess.inCheck();
+
+  let spreadScore = 22;
+  if (lines.length >= 2) {
+    const w1 = getMoverWinProb(lines[0].cp, lines[0].mate, color);
+    const w2 = getMoverWinProb(lines[1].cp, lines[1].mate, color);
+    const w3 = lines[2] ? getMoverWinProb(lines[2].cp, lines[2].mate, color) : w2;
+    const gap12 = Math.max(0, w1 - w2);
+    const gap13 = Math.max(0, w1 - w3);
+    spreadScore = Math.min(58, 12 + gap12 * 1.4 + gap13 * 0.45);
+  }
+
+  const verboseMoves = chess.moves({ verbose: true });
+  const capturesCount = verboseMoves.filter((m) => Boolean(m.captured)).length;
+  const checksCount = verboseMoves.filter((m) => m.san.includes('+')).length;
+
+  const tacticalDensity = Math.min(32, capturesCount * 3.2 + checksCount * 4.5 + (inCheck ? 10 : 0));
+  const branchingBonus = Math.min(10, Math.max(0, legalCount - 14) * 0.42);
+
+  return Math.round(Math.max(8, Math.min(100, spreadScore + tacticalDensity + branchingBonus)));
+}
+
+/**
+ * Detects whether a move is an obvious free capture of an undefended piece.
+ */
+function isObviousFreeCapture(fenBefore: string, uci: string, color: 'w' | 'b'): boolean {
+  try {
+    const chess = new Chess(fenBefore);
+    const from = uci.slice(0, 2);
+    const to = uci.slice(2, 4);
+    const promotion = uci.length > 4 ? uci[4] : undefined;
+    const moved = chess.move({ from, to, promotion });
+    if (!moved || !moved.captured) return false;
+
+    const capturedVal = PIECE_VALUE[moved.captured] ?? 1;
+    const movedVal = PIECE_VALUE[moved.piece] ?? 1;
+    const enemyColor = color === 'w' ? 'b' : 'w';
+    const isDefended = chess.isAttacked(to as Parameters<Chess['isAttacked']>[0], enemyColor);
+
+    if (!isDefended && capturedVal >= 3) {
+      return true;
+    }
+    if (!isDefended && capturedVal >= movedVal) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+const FILES = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'];
+
+type TacticalMotif = 'fork' | 'discovered_check' | 'pin_skewer' | null;
+
+/**
+ * Scans post-move board geometry from `to` to detect forks, royal double attacks,
+ * pins/skewers, and discovered checks.
+ */
+function detectTacticalGeometry(
+  chessAfter: Chess,
+  toSq: string,
+  color: 'w' | 'b',
+  movedPieceType: string
+): { motif: TacticalMotif; motifDesc: string } {
+  const board = chessAfter.board();
+  const enemyColor = color === 'w' ? 'b' : 'w';
+  const movedVal = PIECE_VALUE[movedPieceType] ?? 1;
+
+  const fileIdx = FILES.indexOf(toSq[0]);
+  const rankNum = parseInt(toSq[1], 10);
+  const startR = 8 - rankNum;
+  const startC = fileIdx;
+  if (startR < 0 || startR > 7 || startC < 0 || startC > 7) {
+    return { motif: null, motifDesc: '' };
+  }
+
+  const inBounds = (r: number, c: number) => r >= 0 && r < 8 && c >= 0 && c < 8;
+  const directEnemyTargets: Array<{ sq: string; type: string; val: number; defended: boolean }> = [];
+  let directHitsEnemyKing = false;
+  let hasPinOrSkewer = false;
+
+  const recordTarget = (r: number, c: number) => {
+    const cell = board[r][c];
+    if (!cell || cell.color !== enemyColor) return;
+    const sq = `${FILES[c]}${8 - r}`;
+    if (cell.type === 'k') {
+      directHitsEnemyKing = true;
+      return;
+    }
+    const defended = chessAfter.isAttacked(sq as Parameters<Chess['isAttacked']>[0], enemyColor);
+    directEnemyTargets.push({
+      sq,
+      type: cell.type,
+      val: PIECE_VALUE[cell.type] ?? 1,
+      defended,
+    });
+  };
+
+  if (movedPieceType === 'n') {
+    const deltas = [
+      [-2, -1], [-2, 1], [-1, -2], [-1, 2],
+      [1, -2], [1, 2], [2, -1], [2, 1],
+    ];
+    for (const [dr, dc] of deltas) {
+      const nr = startR + dr;
+      const nc = startC + dc;
+      if (inBounds(nr, nc)) recordTarget(nr, nc);
+    }
+  } else if (movedPieceType === 'p') {
+    const dr = color === 'w' ? -1 : 1;
+    for (const dc of [-1, 1]) {
+      const nr = startR + dr;
+      const nc = startC + dc;
+      if (inBounds(nr, nc)) recordTarget(nr, nc);
+    }
+  } else if (movedPieceType === 'b' || movedPieceType === 'r' || movedPieceType === 'q') {
+    const dirs: Array<[number, number]> = [];
+    if (movedPieceType === 'b' || movedPieceType === 'q') {
+      dirs.push([-1, -1], [-1, 1], [1, -1], [1, 1]);
+    }
+    if (movedPieceType === 'r' || movedPieceType === 'q') {
+      dirs.push([-1, 0], [1, 0], [0, -1], [0, 1]);
+    }
+    for (const [dr, dc] of dirs) {
+      let r = startR + dr;
+      let c = startC + dc;
+      let firstEnemy: { type: string; val: number } | null = null;
+      while (inBounds(r, c)) {
+        const cell = board[r][c];
+        if (cell) {
+          if (!firstEnemy) {
+            if (cell.color === enemyColor) {
+              recordTarget(r, c);
+              if (cell.type !== 'k') {
+                firstEnemy = { type: cell.type, val: PIECE_VALUE[cell.type] ?? 1 };
+                r += dr;
+                c += dc;
+                continue;
+              }
+            }
+            break;
+          } else {
+            // Second piece along the same ray: check pin or skewer
+            if (cell.color === enemyColor) {
+              const secondVal = cell.type === 'k' ? 100 : PIECE_VALUE[cell.type] ?? 1;
+              if (
+                (cell.type === 'k' && firstEnemy.val >= 3) ||
+                (secondVal >= 9 && firstEnemy.val >= 3) ||
+                (firstEnemy.val >= 5 && secondVal >= 5)
+              ) {
+                hasPinOrSkewer = true;
+              }
+            }
+            break;
+          }
+        }
+        r += dr;
+        c += dc;
+      }
+    }
+  }
+
+  const inCheckAfter = chessAfter.inCheck();
+  if (inCheckAfter && !directHitsEnemyKing) {
+    return { motif: 'discovered_check', motifDesc: 'вскрытый шах с тактической угрозой' };
+  }
+
+  // Count genuine targets: undefended pieces, pieces more valuable than mover, or royal-fork partner
+  const strongTargets = directEnemyTargets.filter(
+    (t) =>
+      (!t.defended && t.val >= 1) ||
+      t.val > movedVal + 0.3 ||
+      (directHitsEnemyKing && t.val >= 3 && movedVal <= 5.1)
+  );
+
+  if (directHitsEnemyKing && strongTargets.length >= 1) {
+    return { motif: 'fork', motifDesc: 'двойной удар с шахом королю' };
+  }
+  if (strongTargets.length >= 2) {
+    return { motif: 'fork', motifDesc: 'вилка / двойное нападение на фигуры соперника' };
+  }
+  if (hasPinOrSkewer) {
+    return { motif: 'pin_skewer', motifDesc: 'связка или линейный удар (рентген)' };
+  }
+
+  return { motif: null, motifDesc: '' };
+}
+
+/**
+ * Rigorous SEE-verified sacrifice and tactical classification analyzer.
+ */
+function checkSacrificeAndTacticalMotif(
+  fenBefore: string,
+  fenAfter: string,
+  uci: string,
+  color: 'w' | 'b',
+  bestLine: EngineLine | undefined,
+  afterLine: EngineLine | undefined
+): {
+  netSacrifice: number;
+  isEqualOrBetterTrade: boolean;
+  isCapture: boolean;
+  givesCheck: boolean;
+  isCastles: boolean;
+  isUnderpromotion: boolean;
+  forcedDepthPlies: number;
+  tacticalMotif: TacticalMotif;
+  tacticalMotifDesc: string;
+} {
+  const chessBefore = new Chess(fenBefore);
+  const chessAfter = new Chess(fenAfter);
+
+  const from = uci.slice(0, 2);
+  const to = uci.slice(2, 4);
+  const promotion = uci.length > 4 ? uci[4] : undefined;
+  const moveObj = chessBefore.moves({ verbose: true }).find(
+    (m) => m.from === from && m.to === to && (m.promotion ?? undefined) === promotion
+  );
+
+  const movedPieceType = moveObj?.piece ?? 'p';
+  const movedPieceVal = PIECE_VALUE[movedPieceType] ?? 1;
+  const capturedVal = moveObj?.captured ? PIECE_VALUE[moveObj.captured] ?? 0 : 0;
+  const isCapture = Boolean(moveObj?.captured);
+  const isCastles = Boolean(moveObj && (moveObj.flags.includes('k') || moveObj.flags.includes('q')));
+  const givesCheck = chessAfter.inCheck();
+  const isUnderpromotion = Boolean(promotion && promotion !== 'q');
+
+  // SEE material risked on destination square after move (takes defenders into account!)
+  const seeLossOnTo = seeOnSquare(chessAfter, to);
+  const destNetSacrifice = Math.max(0, seeLossOnTo - capturedVal);
+
+  // Also check if opponent's top reply is simply a mutual desperado capture of equal value
+  let isMutualCrossTrade = false;
+  const replyUci = afterLine?.pvUci[0];
+  if (isCapture && replyUci && replyUci.length >= 4) {
+    const rFrom = replyUci.slice(0, 2);
+    const rTo = replyUci.slice(2, 4);
+    const rPromo = replyUci.length > 4 ? replyUci[4] : undefined;
+    const replyMove = chessAfter.moves({ verbose: true }).find(
+      (m) => m.from === rFrom && m.to === rTo && (m.promotion ?? undefined) === rPromo
+    );
+    if (replyMove?.captured) {
+      const replyCapVal = PIECE_VALUE[replyMove.captured] ?? 0;
+      if (capturedVal >= replyCapVal - 0.35 && capturedVal >= 3) {
+        isMutualCrossTrade = true;
+      }
+    }
+  }
+
+  // Detect equal/better piece exchange (including QxP-QxQ-PxQ where SEE on `to` is 0!)
+  const isEqualOrBetterTrade =
+    isMutualCrossTrade ||
+    (isCapture && capturedVal >= movedPieceVal - 0.25 && capturedVal >= 3) ||
+    (isCapture && movedPieceType === 'q' && seeLossOnTo <= 1.5 && capturedVal >= 1);
+
+  // Check if another valuable friendly piece (>= 3) was left genuinely hanging via SEE
+  let ignoredPieceSeeLoss = 0;
+  if (!isEqualOrBetterTrade && (!isCapture || capturedVal < 3)) {
+    const boardAfter = chessAfter.board();
+    for (let r = 0; r < 8; r++) {
+      for (let c = 0; c < 8; c++) {
+        const cell = boardAfter[r][c];
+        if (cell && cell.color === color && (PIECE_VALUE[cell.type] ?? 0) >= 3) {
+          const sq = `${FILES[c]}${8 - r}`;
+          if (sq !== to) {
+            const seeIgnored = seeOnSquare(chessAfter, sq);
+            if (seeIgnored > ignoredPieceSeeLoss) {
+              ignoredPieceSeeLoss = seeIgnored;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  const netSacrifice = isEqualOrBetterTrade
+    ? 0
+    : Math.max(destNetSacrifice, Math.max(0, ignoredPieceSeeLoss - capturedVal));
+
+  let forcedDepthPlies = 1;
+  if (bestLine && bestLine.pvUci.length >= 3) {
+    forcedDepthPlies = Math.min(8, bestLine.pvUci.length);
+  }
+
+  const { motif: tacticalMotif, motifDesc: tacticalMotifDesc } = detectTacticalGeometry(
+    chessAfter,
+    to,
+    color,
+    movedPieceType
+  );
+
+  return {
+    netSacrifice,
+    isEqualOrBetterTrade,
+    isCapture,
+    givesCheck,
+    isCastles,
+    isUnderpromotion,
+    forcedDepthPlies,
+    tacticalMotif,
+    tacticalMotifDesc,
+  };
+}
+
+export interface ClassifyMoveInput {
+  ply: number;
+  color: 'w' | 'b';
+  uci: string;
+  san: string;
+  from?: string;
+  to?: string;
+  fenBefore: string;
+  fenAfter: string;
+  linesBefore: EngineLine[];
+  linesAfter: EngineLine[];
+  isBookMove: boolean;
+  complexity: number;
+  prevMoveToSquare?: string;
+  prevMoveCaptured?: boolean;
+}
+
+export function classifyEvaluatedMove(input: ClassifyMoveInput): {
+  classification: MoveClass;
+  winProbBefore: number;
+  winProbAfter: number;
+  winProbLoss: number;
+  bestWinProb: number;
+  evalBeforeCp: number;
+  mateBefore: number | null;
+  evalAfterCp: number;
+  mateAfter: number | null;
+  bestMoveUci: string;
+  bestMoveSan: string;
+  reason?: string;
+} {
+  const {
+    ply,
+    color,
+    uci,
+    fenBefore,
+    fenAfter,
+    linesBefore,
+    linesAfter,
+    isBookMove,
+    complexity,
+    prevMoveToSquare,
+    prevMoveCaptured,
+  } = input;
+
+  const toSq = input.to || uci.slice(2, 4);
+  const isRecapture = Boolean(prevMoveCaptured && prevMoveToSquare && prevMoveToSquare === toSq);
+
+  const pv1 = linesBefore[0];
+  const pv2 = linesBefore[1];
+  const pv3 = linesBefore[2];
+
+  const evalBeforeCp = pv1 ? pv1.cp : 0;
+  const mateBefore = pv1 ? pv1.mate : null;
+  const bestWinProb = pv1 ? getMoverWinProb(pv1.cp, pv1.mate, color) : 50;
+
+  const afterLine = linesAfter[0];
+  const evalAfterCp = afterLine ? afterLine.cp : evalBeforeCp;
+  const mateAfter = afterLine ? afterLine.mate : null;
+  const winProbAfter = afterLine ? getMoverWinProb(afterLine.cp, afterLine.mate, color) : bestWinProb;
+
+  const winProbLoss = Math.max(0, bestWinProb - winProbAfter);
+  const bestMoveUci = pv1?.pvUci[0] || uci;
+  const bestMoveSan = pv1?.pvSan[0] || input.san;
+
+  if (isBookMove) {
+    return {
+      classification: 'theory',
+      winProbBefore: bestWinProb,
+      winProbAfter,
+      winProbLoss: 0,
+      bestWinProb,
+      evalBeforeCp,
+      mateBefore,
+      evalAfterCp,
+      mateAfter,
+      bestMoveUci,
+      bestMoveSan,
+      reason: 'Совпадает с дебютной теорией из базы партий.',
+    };
+  }
+
+  const pv1Match = bestMoveUci === uci;
+  const pv2Match = pv2?.pvUci[0] === uci;
+  const pv3Match = pv3?.pvUci[0] === uci;
+
+  const pv2WinProb = pv2 ? getMoverWinProb(pv2.cp, pv2.mate, color) : bestWinProb - 3;
+  const gapToSecond = Math.max(0, bestWinProb - pv2WinProb);
+
+  // Missed Win (Chessis style)
+  if (bestWinProb >= 84 && winProbAfter <= 62 && winProbLoss >= 20) {
+    return {
+      classification: 'missed_win',
+      winProbBefore: bestWinProb,
+      winProbAfter,
+      winProbLoss,
+      bestWinProb,
+      evalBeforeCp,
+      mateBefore,
+      evalAfterCp,
+      mateAfter,
+      bestMoveUci,
+      bestMoveSan,
+      reason: `Позиция была выигранной (${bestWinProb.toFixed(0)}% шансов), но после хода перевес исчез (осталось ${winProbAfter.toFixed(0)}%).`,
+    };
+  }
+
+  // Missed Opportunity (Chess.com style)
+  if (
+    !pv1Match &&
+    gapToSecond >= 14 &&
+    winProbLoss >= 11 &&
+    winProbLoss < 24 &&
+    winProbAfter >= 44
+  ) {
+    return {
+      classification: 'missed_opportunity',
+      winProbBefore: bestWinProb,
+      winProbAfter,
+      winProbLoss,
+      bestWinProb,
+      evalBeforeCp,
+      mateBefore,
+      evalAfterCp,
+      mateAfter,
+      bestMoveUci,
+      bestMoveSan,
+      reason: `Упущен сильный ресурс ${bestMoveSan}, который давал существенный скачок в оценке (+${gapToSecond.toFixed(0)}% Win).`,
+    };
+  }
+
+  const obviousFreeCapture = isObviousFreeCapture(fenBefore, uci, color);
+  const {
+    netSacrifice,
+    isEqualOrBetterTrade,
+    isCapture,
+    givesCheck,
+    isCastles,
+    isUnderpromotion,
+    forcedDepthPlies,
+    tacticalMotif,
+    tacticalMotifDesc,
+  } = checkSacrificeAndTacticalMotif(fenBefore, fenAfter, uci, color, pv1, afterLine);
+
+  const isTrueSacrifice = netSacrifice >= 1.8;
+
+  const moverMate1 = mateBefore !== null ? (color === 'w' ? mateBefore : -mateBefore) : null;
+  const pv2MateRaw = pv2 ? pv2.mate : null;
+  const moverMate2 = pv2MateRaw !== null ? (color === 'w' ? pv2MateRaw : -pv2MateRaw) : null;
+  const rawCpBeforeMover = color === 'w' ? evalBeforeCp : -evalBeforeCp;
+  const pv2MoverCp = pv2 ? (color === 'w' ? pv2.cp : -pv2.cp) : rawCpBeforeMover - 100;
+  const matLeadBefore = materialBalance(fenBefore, color);
+
+  const hasSacrificialMateSeparation =
+    moverMate1 !== null &&
+    moverMate1 >= 2 &&
+    isTrueSacrifice &&
+    matLeadBefore < 8 &&
+    (((moverMate2 === null || moverMate2 <= 0) && pv2MoverCp < 900) ||
+      (moverMate2 !== null && moverMate2 >= moverMate1 + 2));
+
+  const mateSepReason = hasSacrificialMateSeparation
+    ? moverMate2 !== null && moverMate2 > 0
+      ? `2-я линия ведёт лишь к более долгому мату (в ${moverMate2} ход.)`
+      : `2-я линия даёт лишь перевес (${(pv2MoverCp / 100).toFixed(1)}) без форсированного мата`
+    : `2-я линия хуже на ${gapToSecond.toFixed(0)}% Win`;
+
+  // 1. True Brilliant (!!+): ONLY real multi-ply sacrifices or sound underpromotions with massive gap/mate separation & complexity
+  if (
+    ply >= 8 &&
+    (pv1Match || winProbLoss <= 1.0) &&
+    (bestWinProb < 92 || (hasSacrificialMateSeparation && moverMate1 !== null && moverMate1 >= 3)) &&
+    winProbAfter >= 48 &&
+    !obviousFreeCapture &&
+    !isRecapture &&
+    !isEqualOrBetterTrade &&
+    (netSacrifice >= 1.9 || isUnderpromotion) &&
+    forcedDepthPlies >= 4 &&
+    ((gapToSecond >= 18 && complexity >= 50) ||
+      (hasSacrificialMateSeparation &&
+        moverMate1 !== null &&
+        (moverMate1 >= 4 || netSacrifice >= 4.0) &&
+        complexity >= 34))
+  ) {
+    const motifText = isUnderpromotion
+      ? 'редкое слабое превращение пешки'
+      : `чистая жертва ~${netSacrifice.toFixed(1)} пеш.${
+          hasSacrificialMateSeparation && moverMate1 ? ` с матом в ${moverMate1}` : ''
+        }`;
+    return {
+      classification: 'true_brilliant',
+      winProbBefore: bestWinProb,
+      winProbAfter,
+      winProbLoss,
+      bestWinProb,
+      evalBeforeCp,
+      mateBefore,
+      evalAfterCp,
+      mateAfter,
+      bestMoveUci,
+      bestMoveSan,
+      reason: `Глубокая комбинация (≥ ${forcedDepthPlies} полуходов, сложность ${complexity}/100): ${motifText}; ${mateSepReason}.`,
+    };
+  }
+
+  // 2. Classic Brilliant (!!): genuine SEE-verified material sacrifice that keeps/wins advantage or forces mate
+  if (
+    ply >= 6 &&
+    (pv1Match || winProbLoss <= 1.8) &&
+    (bestWinProb < 93.5 || hasSacrificialMateSeparation) &&
+    winProbAfter >= 47 &&
+    !obviousFreeCapture &&
+    !isRecapture &&
+    !isEqualOrBetterTrade &&
+    isTrueSacrifice &&
+    (hasSacrificialMateSeparation || gapToSecond >= 5.5 || (complexity >= 35 && gapToSecond >= 2.0))
+  ) {
+    return {
+      classification: 'brilliant',
+      winProbBefore: bestWinProb,
+      winProbAfter,
+      winProbLoss,
+      bestWinProb,
+      evalBeforeCp,
+      mateBefore,
+      evalAfterCp,
+      mateAfter,
+      bestMoveUci,
+      bestMoveSan,
+      reason: hasSacrificialMateSeparation
+        ? `Жертва (~${netSacrifice.toFixed(1)} пеш.) с форсированным матом в ${moverMate1}: ${mateSepReason}.`
+        : `Обоснованная жертва (~${netSacrifice.toFixed(1)} пеш.) с тактической компенсацией (отрыв ${gapToSecond.toFixed(1)}% Win, сложность ${complexity}/100).`,
+    };
+  }
+
+  // 3. Tactical Shot (⚡): forks, royal double attacks, discovered checks, pins/skewers WITHOUT material sacrifice
+  if (
+    ply >= 6 &&
+    (pv1Match || winProbLoss <= 1.5) &&
+    bestWinProb < 96 &&
+    winProbAfter >= 45 &&
+    !obviousFreeCapture &&
+    !isRecapture &&
+    !isEqualOrBetterTrade &&
+    tacticalMotif !== null &&
+    (gapToSecond >= 4.0 || (tacticalMotif === 'fork' && complexity >= 28))
+  ) {
+    return {
+      classification: 'tactical_shot',
+      winProbBefore: bestWinProb,
+      winProbAfter,
+      winProbLoss,
+      bestWinProb,
+      evalBeforeCp,
+      mateBefore,
+      evalAfterCp,
+      mateAfter,
+      bestMoveUci,
+      bestMoveSan,
+      reason: `Тактический приём: ${tacticalMotifDesc} (отрыв от альтернатив ${gapToSecond.toFixed(1)}% Win).`,
+    };
+  }
+
+  // 4. Quiet Move (◈): non-check, non-capture strong positional/prophylactic move outperforming alternatives
+  if (
+    ply >= 8 &&
+    (pv1Match || winProbLoss <= 1.2) &&
+    !isCapture &&
+    !givesCheck &&
+    !isCastles &&
+    bestWinProb < 93 &&
+    winProbAfter >= 46 &&
+    gapToSecond >= 7.5
+  ) {
+    return {
+      classification: 'quiet_move',
+      winProbBefore: bestWinProb,
+      winProbAfter,
+      winProbLoss,
+      bestWinProb,
+      evalBeforeCp,
+      mateBefore,
+      evalAfterCp,
+      mateAfter,
+      bestMoveUci,
+      bestMoveSan,
+      reason: `Сильный тихий ход без шаха и взятия — 2-я линия уступает на ${gapToSecond.toFixed(0)}% Win.`,
+    };
+  }
+
+  // 5. Great / Strong (!): forcing only-move / sharp capture / check separating sharply from 2nd line
+  if (
+    ply >= 6 &&
+    (pv1Match || winProbLoss <= 1.2) &&
+    !isRecapture &&
+    !obviousFreeCapture &&
+    !isEqualOrBetterTrade &&
+    gapToSecond >= 10.5
+  ) {
+    return {
+      classification: 'great',
+      winProbBefore: bestWinProb,
+      winProbAfter,
+      winProbLoss,
+      bestWinProb,
+      evalBeforeCp,
+      mateBefore,
+      evalAfterCp,
+      mateAfter,
+      bestMoveUci,
+      bestMoveSan,
+      reason: `Единственный точный ресурс, сохраняющий оценку (2-я линия хуже на ${gapToSecond.toFixed(0)}% Win).`,
+    };
+  }
+
+  // 6. Best (★): 1st engine line or <= 1.6% loss (including routine recaptures and sound trades)
+  if (pv1Match || winProbLoss <= 1.6) {
+    return {
+      classification: 'best',
+      winProbBefore: bestWinProb,
+      winProbAfter,
+      winProbLoss,
+      bestWinProb,
+      evalBeforeCp,
+      mateBefore,
+      evalAfterCp,
+      mateAfter,
+      bestMoveUci,
+      bestMoveSan,
+    };
+  }
+
+  // 7. Solid (◆): 2nd or 3rd engine line with reliable retention (<= 4.2% loss)
+  if ((pv2Match || pv3Match) && winProbLoss <= 4.2) {
+    return {
+      classification: 'solid',
+      winProbBefore: bestWinProb,
+      winProbAfter,
+      winProbLoss,
+      bestWinProb,
+      evalBeforeCp,
+      mateBefore,
+      evalAfterCp,
+      mateAfter,
+      bestMoveUci,
+      bestMoveSan,
+      reason: pv2Match ? '2-я линия движка с надёжным сохранением позиции.' : '3-я линия движка с надёжным сохранением позиции.',
+    };
+  }
+
+  // 8. Good (✓)
+  if (winProbLoss <= 6.5) {
+    return {
+      classification: 'good',
+      winProbBefore: bestWinProb,
+      winProbAfter,
+      winProbLoss,
+      bestWinProb,
+      evalBeforeCp,
+      mateBefore,
+      evalAfterCp,
+      mateAfter,
+      bestMoveUci,
+      bestMoveSan,
+    };
+  }
+
+  // 9. Inaccuracy (?!)
+  if (winProbLoss <= 12.5) {
+    return {
+      classification: 'inaccuracy',
+      winProbBefore: bestWinProb,
+      winProbAfter,
+      winProbLoss,
+      bestWinProb,
+      evalBeforeCp,
+      mateBefore,
+      evalAfterCp,
+      mateAfter,
+      bestMoveUci,
+      bestMoveSan,
+    };
+  }
+
+  // 10. Mistake (?)
+  if (winProbLoss <= 23) {
+    return {
+      classification: 'mistake',
+      winProbBefore: bestWinProb,
+      winProbAfter,
+      winProbLoss,
+      bestWinProb,
+      evalBeforeCp,
+      mateBefore,
+      evalAfterCp,
+      mateAfter,
+      bestMoveUci,
+      bestMoveSan,
+    };
+  }
+
+  // 11. Blunder (??)
+  return {
+    classification: 'blunder',
+    winProbBefore: bestWinProb,
+    winProbAfter,
+    winProbLoss,
+    bestWinProb,
+    evalBeforeCp,
+    mateBefore,
+    evalAfterCp,
+    mateAfter,
+    bestMoveUci,
+    bestMoveSan,
+  };
+}
+
+function countNonKingBoardMaterial(fen: string): number {
+  const weights: Record<string, number> = { p: 1, n: 3, b: 3, r: 5, q: 9 };
+  const board = fen.split(' ')[0];
+  let sum = 0;
+  for (const ch of board) {
+    const w = weights[ch.toLowerCase()];
+    if (w) sum += w;
+  }
+  return sum;
+}
+
+/**
+ * Computes consistent Opening / Middlegame / Endgame boundary plies shared by EvalChart,
+ * Chessis report bars, and StyleEngine.
+ */
+export function detectGamePhaseBoundaries(moves: EvaluatedMove[]): {
+  openingEndPly: number;
+  endgameStartPly: number;
+} {
+  if (moves.length === 0) {
+    return { openingEndPly: 0, endgameStartPly: 9999 };
+  }
+
+  const openingEndPly = Math.min(20, Math.max(8, Math.round(moves.length * 0.22)));
+  let endgameStartPly = moves[moves.length - 1].ply + 1;
+
+  for (const m of moves) {
+    if (m.ply > openingEndPly && countNonKingBoardMaterial(m.fenBefore) <= 26) {
+      endgameStartPly = m.ply;
+      break;
+    }
+  }
+
+  return { openingEndPly, endgameStartPly };
+}
+
+/**
+ * Estimates game performance Elo (400..2850) from calibrated precision,
+ * complexity navigated, brilliant/great finds, and simple blunders.
+ */
+export function estimatePerformanceElo(
+  moves: EvaluatedMove[],
+  color: 'w' | 'b',
+  calibratedAccuracy: number
+): number {
+  const playerMoves = moves.filter((m) => m.color === color);
+  if (playerMoves.length === 0) return 1200;
+
+  // Non-linear Chessis/Chess.com style accuracy -> performance Elo curve
+  let baseElo = 450;
+  if (calibratedAccuracy <= 60) {
+    baseElo = 420 + (calibratedAccuracy / 60) * 380;
+  } else if (calibratedAccuracy <= 78) {
+    baseElo = 800 + ((calibratedAccuracy - 60) / 18) * 520;
+  } else if (calibratedAccuracy <= 88) {
+    baseElo = 1320 + ((calibratedAccuracy - 78) / 10) * 520;
+  } else if (calibratedAccuracy <= 95) {
+    baseElo = 1840 + ((calibratedAccuracy - 88) / 7) * 560;
+  } else {
+    baseElo = 2400 + ((calibratedAccuracy - 95) / 5) * 450;
+  }
+
+  const avgComplexity =
+    playerMoves.reduce((sum, m) => sum + m.complexity, 0) / playerMoves.length;
+  const complexityBonus = (avgComplexity - 40) * 4.5;
+
+  const blunders = playerMoves.filter((m) => m.classification === 'blunder').length;
+  const missedWins = playerMoves.filter((m) => m.classification === 'missed_win').length;
+  const brilliants = playerMoves.filter(
+    (m) => m.classification === 'brilliant' || m.classification === 'true_brilliant'
+  ).length;
+  const greats = playerMoves.filter((m) => m.classification === 'great').length;
+
+  const tacticalAdj = brilliants * 65 + greats * 22 - blunders * 75 - missedWins * 45;
+  const rawElo = baseElo + complexityBonus + tacticalAdj;
+  const clamped = Math.max(400, Math.min(2850, rawElo));
+  return Math.round(clamped / 10) * 10;
+}
+
+/**
+ * Computes raw accuracy and opponent-calibrated + complexity-weighted accuracy.
+ * Prevents inflated 99% scores when the opponent blunders away trivial games.
+ */
+export function computeCalibratedAccuracies(
+  moves: EvaluatedMove[],
+  color: 'w' | 'b'
+): {
+  rawAccuracy: number;
+  calibratedAccuracy: number;
+  opponentAccuracyAvg: number;
+} {
+  const playerMoves = moves.filter((m) => m.color === color);
+  const opponentMoves = moves.filter((m) => m.color !== color);
+
+  if (playerMoves.length === 0) {
+    return { rawAccuracy: 0, calibratedAccuracy: 0, opponentAccuracyAvg: 0 };
+  }
+
+  const rawList = playerMoves.map((m) => moveAccuracyFromWinLoss(m.winProbLoss));
+  const rawAccuracy = rawList.reduce((a, b) => a + b, 0) / rawList.length;
+
+  const oppList = opponentMoves.map((m) => moveAccuracyFromWinLoss(m.winProbLoss));
+  const opponentAccuracyAvg =
+    oppList.length > 0 ? oppList.reduce((a, b) => a + b, 0) / oppList.length : 80;
+
+  let weightedSum = 0;
+  let weightTotal = 0;
+
+  for (const m of playerMoves) {
+    const acc = moveAccuracyFromWinLoss(m.winProbLoss);
+    const alreadyDecided = m.winProbBefore >= 94 || m.winProbBefore <= 6;
+    const complexityWeight = alreadyDecided ? 0.35 : 0.65 + (m.complexity / 100) * 0.9;
+    weightedSum += acc * complexityWeight;
+    weightTotal += complexityWeight;
+  }
+
+  let calibrated = weightTotal > 0 ? weightedSum / weightTotal : rawAccuracy;
+
+  const oppBlunders = opponentMoves.filter(
+    (m) => m.classification === 'blunder' || m.classification === 'missed_win'
+  ).length;
+  if (opponentAccuracyAvg < 76 || oppBlunders >= 2) {
+    const weaknessGap = Math.max(0, 78 - opponentAccuracyAvg);
+    const blunderFactor = Math.min(6.5, oppBlunders * 1.4 + weaknessGap * 0.22);
+    if (calibrated > 85) {
+      calibrated = calibrated - blunderFactor * ((calibrated - 80) / 20);
+    }
+  }
+
+  return {
+    rawAccuracy: Number(rawAccuracy.toFixed(1)),
+    calibratedAccuracy: Number(Math.max(0, Math.min(100, calibrated)).toFixed(1)),
+    opponentAccuracyAvg: Number(opponentAccuracyAvg.toFixed(1)),
+  };
+}

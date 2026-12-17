@@ -1,0 +1,1370 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Chess } from 'chess.js';
+import {
+  ArrowUpDown,
+  Copy,
+  Check,
+  SlidersHorizontal,
+  Volume2,
+  VolumeX,
+  BookOpen,
+  GitBranch,
+  Undo2,
+} from 'lucide-react';
+import {
+  ActiveTab,
+  AppSettings,
+  BotConfig,
+  DatabaseQueryConfig,
+  EngineLine,
+  EvaluatedMove,
+  PlayerStyleProfile,
+  SavedGameRecord,
+  TraitKey,
+  VariationNode,
+} from './types/chess';
+import { SAMPLE_GAMES } from './data/sampleGames';
+import {
+  loadDbConfig,
+  loadSavedGames,
+  loadSavedProfiles,
+  loadSettings,
+  saveDbConfig,
+  saveGames,
+  saveProfiles,
+  saveSettings,
+} from './services/storage';
+import {
+  AnalysisProgress,
+  extractPliesFromPgn,
+  runTwoPassGameAnalysis,
+} from './services/gameAnalyzer';
+import { stockfishService } from './services/stockfishService';
+import { chooseAdaptiveBotMove } from './services/adaptiveBot';
+import { buildPlayerStyleProfile, mergeStyleProfiles } from './utils/styleEngine';
+import { classifyEvaluatedMove, computePositionComplexity } from './utils/classifications';
+import { buildExportPgn, triggerPgnDownload } from './utils/pgnExport';
+import { soundEngine } from './utils/sound';
+import { ChessBoard, BoardArrow } from './components/ChessBoard';
+import { EvalBar } from './components/EvalBar';
+import { AnalysisPanel, DisplayMoveNode } from './components/AnalysisPanel';
+import { ProfilePanel } from './components/ProfilePanel';
+import { BotsPanel } from './components/BotsPanel';
+import { DatabasePanel } from './components/DatabasePanel';
+import { LoadGameModal } from './components/LoadGameModal';
+import { SettingsModal } from './components/SettingsModal';
+
+const DEFAULT_CUSTOM_TRAITS: Record<TraitKey, number> = {
+  exchangeAppetite: 50,
+  pawnStructureCare: 60,
+  earlyCastling: 70,
+  nonObviousTactics: 55,
+  tacticalDepth: 55,
+  kingAggression: 55,
+  complexityComposure: 60,
+  blunderComplexity: 60,
+  endgameTechnique: 60,
+  openingDiscipline: 62,
+  pieceActivity: 58,
+  sacrificialBoldness: 52,
+  defensiveResilience: 58,
+  advantageConversion: 65,
+  initiativeDrive: 58,
+  calculationConsistency: 62,
+};
+
+function buildNodesFromChess(startFen: string | null, pgnText: string): {
+  nodes: DisplayMoveNode[];
+  headers: Record<string, string>;
+  initialFen: string;
+} {
+  if (startFen && !pgnText) {
+    return { nodes: [], headers: {}, initialFen: startFen };
+  }
+  const { plies, headers } = extractPliesFromPgn(pgnText);
+  const initialFen = headers['FEN'] || new Chess().fen();
+  return {
+    nodes: plies,
+    headers,
+    initialFen,
+  };
+}
+
+export default function App() {
+  const [settings, setSettings] = useState<AppSettings>(() => loadSettings());
+  const [dbConfig, setDbConfig] = useState<DatabaseQueryConfig>(() => loadDbConfig());
+  const [savedProfiles, setSavedProfiles] = useState<PlayerStyleProfile[]>(() => loadSavedProfiles());
+  const [savedGames, setSavedGames] = useState<SavedGameRecord[]>(() => loadSavedGames());
+
+  const [activeTab, setActiveTab] = useState<ActiveTab>('analysis');
+  const [orientation, setOrientation] = useState<'w' | 'b'>('w');
+  const [loadModalOpen, setLoadModalOpen] = useState(false);
+  const [settingsModalOpen, setSettingsModalOpen] = useState(false);
+  const [copiedFen, setCopiedFen] = useState(false);
+
+  // Game state
+  const [initialFen, setInitialFen] = useState<string>(() => new Chess().fen());
+  const [moves, setMoves] = useState<DisplayMoveNode[]>(() => {
+    try {
+      return buildNodesFromChess(null, SAMPLE_GAMES[0].pgn).nodes;
+    } catch {
+      return [];
+    }
+  });
+  const [gameMeta, setGameMeta] = useState<{
+    title: string;
+    whiteName: string;
+    blackName: string;
+    whiteElo?: number;
+    blackElo?: number;
+    opening?: string;
+    result: string;
+  }>(() => ({
+    title: SAMPLE_GAMES[0].title,
+    whiteName: 'Морфи, Пол',
+    blackName: 'Герцог Карл / граф Исуар',
+    whiteElo: 2520,
+    blackElo: 1980,
+    opening: 'C41 · Защита Филидора',
+    result: '1-0',
+  }));
+  const [currentPly, setCurrentPly] = useState<number>(0);
+
+  // Variation branch state (non-destructive exploration)
+  const [variationAnchorPly, setVariationAnchorPly] = useState<number | null>(null);
+  const [variationMoves, setVariationMoves] = useState<VariationNode[]>([]);
+  const [variationStep, setVariationStep] = useState<number>(0);
+  const [variationEvals, setVariationEvals] = useState<Record<number, EvaluatedMove>>({});
+  const [isEvaluatingVariationMove, setIsEvaluatingVariationMove] = useState<boolean>(false);
+  const variationTokenRef = useRef<number>(0);
+
+  // Analysis state
+  const [evaluatedMoves, setEvaluatedMoves] = useState<EvaluatedMove[]>([]);
+  const [isAnalyzing, setIsAnalyzing] = useState(false);
+  const [analysisProgress, setAnalysisProgress] = useState<AnalysisProgress | null>(null);
+  const analysisSignalRef = useRef<{ cancelled: boolean }>({ cancelled: false });
+
+  // Live single-position eval
+  const [liveLines, setLiveLines] = useState<EngineLine[]>([]);
+  const [liveLinesFen, setLiveLinesFen] = useState<string>('');
+  const [isLiveEvaluating, setIsLiveEvaluating] = useState(false);
+  const [nativeEngineAvailable, setNativeEngineAvailable] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    stockfishService.getNativeStatus().then((st) => {
+      if (!active) return;
+      setNativeEngineAvailable(st.available);
+      if (st.available && (settings.nativeThreads || settings.nativeHashMb)) {
+        stockfishService.configureNativeEngine(
+          settings.nativeThreads,
+          settings.nativeHashMb
+        );
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Profiles computed from evaluatedMoves
+  const [currentWhiteProfile, setCurrentWhiteProfile] = useState<PlayerStyleProfile | null>(null);
+  const [currentBlackProfile, setCurrentBlackProfile] = useState<PlayerStyleProfile | null>(null);
+
+  // Adaptive Bots state
+  const [botConfig, setBotConfig] = useState<BotConfig>({
+    enabledWhite: false,
+    enabledBlack: false,
+    whiteProfileId: 'custom',
+    blackProfileId: 'custom',
+    customWhiteTraits: { ...DEFAULT_CUSTOM_TRAITS },
+    customBlackTraits: { ...DEFAULT_CUSTOM_TRAITS },
+    whiteTargetAccuracy: 82,
+    blackTargetAccuracy: 82,
+    compensateStylePenalty: true,
+    useOpeningBookFromDb: false,
+    bookMoveMode: 'most_popular',
+    moveDelayMs: 550,
+  });
+  const [isBotThinking, setIsBotThinking] = useState(false);
+  const [bookStatusMessage, setBookStatusMessage] = useState<string | null>(null);
+  const [botLog, setBotLog] = useState<string[]>([]);
+
+  // Apply UI Theme & dark class on <html>
+  useEffect(() => {
+    const root = document.documentElement;
+    root.setAttribute('data-ui-theme', settings.uiTheme);
+    if (settings.uiTheme === 'analytical-light') {
+      root.classList.remove('dark');
+    } else {
+      root.classList.add('dark');
+    }
+    soundEngine.setEnabled(settings.soundEnabled);
+    saveSettings(settings);
+  }, [settings]);
+
+  useEffect(() => {
+    saveDbConfig(dbConfig);
+  }, [dbConfig]);
+
+  const isInVariation = variationAnchorPly !== null && variationMoves.length > 0 && variationStep > 0;
+
+  // Derived current FEN & board state
+  const currentFen = useMemo(() => {
+    if (isInVariation) {
+      const targetVar = variationMoves[Math.min(variationStep, variationMoves.length) - 1];
+      if (targetVar) return targetVar.fenAfter;
+    }
+    if (currentPly === 0 || moves.length === 0) return initialFen;
+    const target = moves[Math.min(currentPly, moves.length) - 1];
+    return target ? target.fenAfter : initialFen;
+  }, [isInVariation, variationMoves, variationStep, currentPly, moves, initialFen]);
+
+  const currentChess = useMemo(() => {
+    try {
+      return new Chess(currentFen);
+    } catch {
+      return new Chess();
+    }
+  }, [currentFen]);
+
+  const recentFens = useMemo(() => {
+    const list: string[] = [initialFen];
+    const mainLimit = isInVariation && variationAnchorPly !== null ? variationAnchorPly : currentPly;
+    for (let i = 0; i < Math.min(mainLimit, moves.length); i++) {
+      list.push(moves[i].fenAfter);
+    }
+    if (isInVariation) {
+      for (let i = 0; i < Math.min(variationStep, variationMoves.length); i++) {
+        list.push(variationMoves[i].fenAfter);
+      }
+    }
+    return list;
+  }, [initialFen, moves, currentPly, isInVariation, variationAnchorPly, variationMoves, variationStep]);
+
+  const isThreefoldRepetition = useMemo(() => {
+    const currentKey = currentFen.split(' ').slice(0, 4).join(' ');
+    let count = 0;
+    for (const f of recentFens) {
+      if (f.split(' ').slice(0, 4).join(' ') === currentKey) count++;
+    }
+    return count >= 3;
+  }, [recentFens, currentFen]);
+
+  const currentVarNode = isInVariation ? variationMoves[variationStep - 1] ?? null : null;
+  const currentVarEval = isInVariation ? variationEvals[variationStep] ?? null : null;
+
+  const currentMoveNode = isInVariation
+    ? currentVarNode
+    : currentPly > 0
+      ? moves[currentPly - 1] ?? null
+      : null;
+
+  const currentEvalNode = useMemo(() => {
+    if (isInVariation) return currentVarEval;
+    if (currentPly === 0) return null;
+    return evaluatedMoves.find((m) => m.ply === currentPly) ?? null;
+  }, [isInVariation, currentVarEval, currentPly, evaluatedMoves]);
+
+  // Next ply's evalBefore gives eval of currentFen cleanly if evaluated
+  const nextEvalNode = useMemo(() => {
+    if (isInVariation) return null;
+    return evaluatedMoves.find((m) => m.ply === currentPly + 1) ?? null;
+  }, [isInVariation, currentPly, evaluatedMoves]);
+
+  // Compute eval bar score for currentFen
+  const evalBarScore = useMemo(() => {
+    if (currentEvalNode) {
+      return { cp: currentEvalNode.evalAfterCp, mate: currentEvalNode.mateAfter };
+    }
+    if (nextEvalNode) {
+      return { cp: nextEvalNode.evalBeforeCp, mate: nextEvalNode.mateBefore };
+    }
+    if (liveLines.length > 0 && liveLinesFen === currentFen) {
+      return { cp: liveLines[0].cp, mate: liveLines[0].mate };
+    }
+    if (liveLines.length > 0) {
+      return { cp: liveLines[0].cp, mate: liveLines[0].mate };
+    }
+    return { cp: 20, mate: null };
+  }, [currentEvalNode, nextEvalNode, liveLines, liveLinesFen, currentFen]);
+
+  // Arrows on board
+  const boardArrows: BoardArrow[] = useMemo(() => {
+    if (!settings.showBestMoveArrow) return [];
+    const result: BoardArrow[] = [];
+
+    if (
+      currentEvalNode &&
+      currentEvalNode.bestMoveUci.length >= 4 &&
+      currentEvalNode.bestMoveUci !== currentEvalNode.uci
+    ) {
+      result.push({
+        from: currentEvalNode.bestMoveUci.slice(0, 2),
+        to: currentEvalNode.bestMoveUci.slice(2, 4),
+        color: '#2E9E5B',
+        opacity: 0.78,
+        width: 17,
+      });
+    } else if (liveLines[0]?.pvUci[0] && liveLines[0].pvUci[0].length >= 4) {
+      const u = liveLines[0].pvUci[0];
+      result.push({
+        from: u.slice(0, 2),
+        to: u.slice(2, 4),
+        color: '#2E9E5B',
+        opacity: 0.72,
+        width: 16,
+      });
+      if (settings.showThreatArrows && liveLines[1]?.pvUci[0] && liveLines[1].pvUci[0].length >= 4) {
+        const u2 = liveLines[1].pvUci[0];
+        result.push({
+          from: u2.slice(0, 2),
+          to: u2.slice(2, 4),
+          color: '#60A5FA',
+          opacity: 0.45,
+          width: 12,
+        });
+      }
+    }
+    return result;
+  }, [settings.showBestMoveArrow, settings.showThreatArrows, currentEvalNode, liveLines]);
+
+  // Live debounced evaluation of current position when batch analysis is NOT running
+  useEffect(() => {
+    if (isAnalyzing || isBotThinking) return;
+    if (botConfig.enabledWhite || botConfig.enabledBlack) return;
+
+    let cancelled = false;
+    setIsLiveEvaluating(true);
+    const liveDepth = nativeEngineAvailable ? 16 : 12;
+    const timer = window.setTimeout(async () => {
+      try {
+        const lines = await stockfishService.evaluatePosition(currentFen, liveDepth, 3);
+        if (!cancelled) {
+          setLiveLines(lines);
+          setLiveLinesFen(currentFen);
+        }
+      } catch {
+        // ignore if worker stopped or cancelled
+      } finally {
+        if (!cancelled) setIsLiveEvaluating(false);
+      }
+    }, 220);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [currentFen, isAnalyzing, isBotThinking, botConfig.enabledWhite, botConfig.enabledBlack, nativeEngineAvailable]);
+
+  const exitVariation = useCallback(() => {
+    variationTokenRef.current += 1;
+    setIsEvaluatingVariationMove(false);
+    setVariationAnchorPly(null);
+    setVariationMoves([]);
+    setVariationStep(0);
+    setVariationEvals({});
+  }, []);
+
+  // Keyboard navigation
+  useEffect(() => {
+    const handleKey = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        if (isInVariation) {
+          if (variationStep > 1) setVariationStep((s) => s - 1);
+          else exitVariation();
+        } else {
+          setCurrentPly((p) => Math.max(0, p - 1));
+        }
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        if (isInVariation) {
+          setVariationStep((s) => Math.min(variationMoves.length, s + 1));
+        } else {
+          setCurrentPly((p) => Math.min(moves.length, p + 1));
+        }
+      } else if (e.key === 'Home') {
+        e.preventDefault();
+        if (isInVariation) exitVariation();
+        else setCurrentPly(0);
+      } else if (e.key === 'End') {
+        e.preventDefault();
+        if (isInVariation) setVariationStep(variationMoves.length);
+        else setCurrentPly(moves.length);
+      } else if (e.key === 'Escape' && isInVariation) {
+        e.preventDefault();
+        exitVariation();
+      } else if (e.key.toLowerCase() === 'f') {
+        setOrientation((o) => (o === 'w' ? 'b' : 'w'));
+      }
+    };
+    window.addEventListener('keydown', handleKey);
+    return () => window.removeEventListener('keydown', handleKey);
+  }, [moves.length, isInVariation, variationStep, variationMoves.length, exitVariation]);
+
+  const stopRunningAnalysis = useCallback(() => {
+    analysisSignalRef.current.cancelled = true;
+    stockfishService.cancelPending();
+    setIsAnalyzing(false);
+  }, []);
+
+  const handleLoadPgn = useCallback(
+    (pgn: string, customTitle?: string) => {
+      stopRunningAnalysis();
+      exitVariation();
+      setBotConfig((b) => ({ ...b, enabledWhite: false, enabledBlack: false }));
+      setBookStatusMessage(null);
+      try {
+        const { nodes, headers, initialFen: startFen } = buildNodesFromChess(null, pgn);
+        const wName = headers['White'] || 'Белые';
+        const bName = headers['Black'] || 'Чёрные';
+        setInitialFen(startFen);
+        setMoves(nodes);
+        setCurrentPly(nodes.length);
+        setEvaluatedMoves([]);
+        setCurrentWhiteProfile(null);
+        setCurrentBlackProfile(null);
+        setGameMeta({
+          title: customTitle || headers['Event'] || `${wName} — ${bName}`,
+          whiteName: wName,
+          blackName: bName,
+          whiteElo: headers['WhiteElo'] ? parseInt(headers['WhiteElo'], 10) : undefined,
+          blackElo: headers['BlackElo'] ? parseInt(headers['BlackElo'], 10) : undefined,
+          opening: headers['ECO']
+            ? `${headers['ECO']}${headers['Opening'] ? ` · ${headers['Opening']}` : ''}`
+            : headers['Opening'],
+          result: headers['Result'] || '*',
+        });
+      } catch {
+        // invalid pgn handled by modal
+      }
+    },
+    [stopRunningAnalysis, exitVariation]
+  );
+
+  const handleLoadFen = useCallback(
+    (fen: string) => {
+      stopRunningAnalysis();
+      exitVariation();
+      setBotConfig((b) => ({ ...b, enabledWhite: false, enabledBlack: false }));
+      setBookStatusMessage(null);
+      setInitialFen(fen);
+      setMoves([]);
+      setCurrentPly(0);
+      setEvaluatedMoves([]);
+      setCurrentWhiteProfile(null);
+      setCurrentBlackProfile(null);
+      setGameMeta({
+        title: 'Пользовательская позиция (FEN)',
+        whiteName: 'Белые',
+        blackName: 'Чёрные',
+        result: '*',
+      });
+    },
+    [stopRunningAnalysis, exitVariation]
+  );
+
+  const handleResetBoard = () => {
+    handleLoadFen(new Chess().fen());
+    setGameMeta({
+      title: 'Свободная партия',
+      whiteName: 'Игрок (Белые)',
+      blackName: 'Игрок (Чёрные)',
+      result: '*',
+    });
+  };
+
+  const evaluateVariationStep = useCallback(
+    async (
+      stepIndex: number,
+      node: VariationNode,
+      anchorPly: number,
+      prevVarNode: VariationNode | null
+    ) => {
+      const token = ++variationTokenRef.current;
+      setIsEvaluatingVariationMove(true);
+      const varDepth = Math.min(nativeEngineAvailable ? 16 : 13, settings.analysisDepth);
+
+      try {
+        // Reuse main-line eval or cached live eval for fenBefore when available
+        let linesBefore: EngineLine[] | null = null;
+        if (stepIndex === 1) {
+          const nextMain = evaluatedMoves.find((m) => m.ply === anchorPly + 1);
+          if (nextMain && nextMain.linesBefore.length > 0) {
+            linesBefore = nextMain.linesBefore;
+          }
+        }
+        if (!linesBefore && liveLines.length > 0 && liveLinesFen === node.fenBefore) {
+          linesBefore = liveLines;
+        }
+        if (!linesBefore) {
+          linesBefore = await stockfishService.evaluatePosition(node.fenBefore, varDepth, 4);
+        }
+        if (variationTokenRef.current !== token) return;
+
+        const linesAfter = await stockfishService.evaluatePosition(node.fenAfter, varDepth, 4);
+        if (variationTokenRef.current !== token) return;
+
+        const complexity = computePositionComplexity(node.fenBefore, linesBefore, node.color);
+        const prevNode =
+          stepIndex === 1
+            ? anchorPly > 0
+              ? moves[anchorPly - 1]
+              : undefined
+            : prevVarNode ?? undefined;
+
+        const classified = classifyEvaluatedMove({
+          ply: anchorPly + stepIndex,
+          color: node.color,
+          uci: node.uci,
+          san: node.san,
+          from: node.from,
+          to: node.to,
+          fenBefore: node.fenBefore,
+          fenAfter: node.fenAfter,
+          linesBefore,
+          linesAfter,
+          isBookMove: false,
+          complexity,
+          prevMoveToSquare: prevNode?.to,
+          prevMoveCaptured: prevNode ? prevNode.san.includes('x') : false,
+        });
+
+        const evalMove: EvaluatedMove = {
+          ply: anchorPly + stepIndex,
+          moveNumber: node.moveNumber,
+          color: node.color,
+          san: node.san,
+          uci: node.uci,
+          from: node.from,
+          to: node.to,
+          fenBefore: node.fenBefore,
+          fenAfter: node.fenAfter,
+          evalBeforeCp: classified.evalBeforeCp,
+          mateBefore: classified.mateBefore,
+          evalAfterCp: classified.evalAfterCp,
+          mateAfter: classified.mateAfter,
+          winProbBefore: classified.winProbBefore,
+          winProbAfter: classified.winProbAfter,
+          winProbLoss: classified.winProbLoss,
+          bestMoveUci: classified.bestMoveUci,
+          bestMoveSan: classified.bestMoveSan,
+          bestWinProb: classified.bestWinProb,
+          linesBefore,
+          complexity,
+          depth: varDepth,
+          isSecondPassRefined: false,
+          classification: classified.classification,
+          reason: classified.reason,
+        };
+
+        setVariationEvals((prev) => ({ ...prev, [stepIndex]: evalMove }));
+      } catch {
+        // cancelled or engine busy
+      } finally {
+        if (variationTokenRef.current === token) {
+          setIsEvaluatingVariationMove(false);
+        }
+      }
+    },
+    [settings.analysisDepth, evaluatedMoves, liveLines, liveLinesFen, moves]
+  );
+
+  const playMoveSound = (chessAfterMove: Chess, moved: { flags: string; captured?: string }) => {
+    if (chessAfterMove.isGameOver()) {
+      soundEngine.play('gameover');
+    } else if (chessAfterMove.inCheck()) {
+      soundEngine.play('check');
+    } else if (moved.flags.includes('k') || moved.flags.includes('q')) {
+      soundEngine.play('castle');
+    } else if (moved.captured) {
+      soundEngine.play('capture');
+    } else {
+      soundEngine.play('move');
+    }
+  };
+
+  const applyMoveOnBoard = useCallback(
+    (from: string, to: string, promotion?: string): boolean => {
+      const chess = new Chess(currentFen);
+      try {
+        const moved = chess.move({ from, to, promotion: promotion || 'q' });
+        if (!moved) return false;
+
+        const playedUci = `${moved.from}${moved.to}${moved.promotion ?? ''}`;
+        const botsActive = botConfig.enabledWhite || botConfig.enabledBlack;
+
+        // Case 1: Already inside a variation branch
+        if (isInVariation && variationAnchorPly !== null) {
+          const nextInVar = variationMoves[variationStep];
+          if (nextInVar && nextInVar.uci === playedUci) {
+            setVariationStep(variationStep + 1);
+            playMoveSound(chess, moved);
+            return true;
+          }
+
+          const baseVar = variationMoves.slice(0, variationStep);
+          const nextStep = baseVar.length + 1;
+          const absPly = variationAnchorPly + nextStep;
+          const moveNumber = Math.floor((absPly - 1) / 2) + 1;
+          const varNode: VariationNode = {
+            plyInBranch: nextStep,
+            moveNumber,
+            color: moved.color,
+            san: moved.san,
+            uci: playedUci,
+            from: moved.from,
+            to: moved.to,
+            fenBefore: currentFen,
+            fenAfter: chess.fen(),
+          };
+          const prevVar = baseVar.length > 0 ? baseVar[baseVar.length - 1] : null;
+          setVariationMoves([...baseVar, varNode]);
+          setVariationStep(nextStep);
+          setVariationEvals((prev) => {
+            const pruned: Record<number, EvaluatedMove> = {};
+            for (const kStr of Object.keys(prev)) {
+              const k = Number(kStr);
+              if (k <= baseVar.length) pruned[k] = prev[k];
+            }
+            return pruned;
+          });
+          playMoveSound(chess, moved);
+          if (!botsActive) {
+            evaluateVariationStep(nextStep, varNode, variationAnchorPly, prevVar);
+          }
+          return true;
+        }
+
+        // Case 2: User plays the exact next move of the loaded main game -> step forward cleanly
+        if (currentPly < moves.length && moves[currentPly]?.uci === playedUci) {
+          setCurrentPly(currentPly + 1);
+          playMoveSound(chess, moved);
+          return true;
+        }
+
+        // Case 3: Diverging from a rewound game OR testing tactics at the end of an analyzed game -> enter variation branch!
+        if (!botsActive && (currentPly < moves.length || evaluatedMoves.length > 0)) {
+          const anchor = currentPly;
+          const absPly = anchor + 1;
+          const moveNumber = Math.floor((absPly - 1) / 2) + 1;
+          const varNode: VariationNode = {
+            plyInBranch: 1,
+            moveNumber,
+            color: moved.color,
+            san: moved.san,
+            uci: playedUci,
+            from: moved.from,
+            to: moved.to,
+            fenBefore: currentFen,
+            fenAfter: chess.fen(),
+          };
+          setVariationAnchorPly(anchor);
+          setVariationMoves([varNode]);
+          setVariationStep(1);
+          setVariationEvals({});
+          playMoveSound(chess, moved);
+          evaluateVariationStep(1, varNode, anchor, null);
+          return true;
+        }
+
+        // Case 4: Free play / new game / bots playing
+        const baseMoves = moves.slice(0, currentPly);
+        const newPly = baseMoves.length + 1;
+        const moveNumber = Math.floor((newPly - 1) / 2) + 1;
+
+        const newNode: DisplayMoveNode = {
+          ply: newPly,
+          moveNumber,
+          color: moved.color,
+          san: moved.san,
+          uci: playedUci,
+          from: moved.from,
+          to: moved.to,
+          fenBefore: currentFen,
+          fenAfter: chess.fen(),
+        };
+
+        const nextMoves = [...baseMoves, newNode];
+        setMoves(nextMoves);
+        setCurrentPly(newPly);
+        setEvaluatedMoves((prev) => prev.filter((em) => em.ply <= baseMoves.length));
+        playMoveSound(chess, moved);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    [
+      currentFen,
+      botConfig.enabledWhite,
+      botConfig.enabledBlack,
+      isInVariation,
+      variationAnchorPly,
+      variationMoves,
+      variationStep,
+      currentPly,
+      moves,
+      evaluatedMoves.length,
+      evaluateVariationStep,
+    ]
+  );
+
+  const handleExportPgn = useCallback(
+    (mode: 'clean' | 'annotated') => {
+      if (moves.length === 0) return;
+      const pgnText = buildExportPgn({
+        initialFen,
+        moves,
+        evaluatedMoves,
+        gameMeta,
+        mode,
+      });
+      const baseName = `${gameMeta.whiteName}-vs-${gameMeta.blackName}`;
+      triggerPgnDownload(pgnText, baseName, mode);
+    },
+    [initialFen, moves, evaluatedMoves, gameMeta]
+  );
+
+  const handleStartAnalysis = async () => {
+    if (moves.length === 0 || isAnalyzing) return;
+    exitVariation();
+    setBotConfig((b) => ({ ...b, enabledWhite: false, enabledBlack: false }));
+    analysisSignalRef.current = { cancelled: false };
+    setIsAnalyzing(true);
+    setEvaluatedMoves([]);
+    setAnalysisProgress({ phase: 'pass1', completed: 0, total: moves.length, currentDepth: 12 });
+
+    try {
+      const finalEvaluated = await runTwoPassGameAnalysis({
+        plies: moves,
+        targetDepth: settings.analysisDepth,
+        multiPv: settings.multiPv,
+        signal: analysisSignalRef.current,
+        onProgress: (p) => setAnalysisProgress(p),
+        onMovesUpdated: (updated) => {
+          setEvaluatedMoves(updated);
+        },
+      });
+
+      if (!analysisSignalRef.current.cancelled && finalEvaluated.length > 0) {
+        const wProf = buildPlayerStyleProfile(gameMeta.whiteName, finalEvaluated, 'w');
+        const bProf = buildPlayerStyleProfile(gameMeta.blackName, finalEvaluated, 'b');
+        setCurrentWhiteProfile(wProf);
+        setCurrentBlackProfile(bProf);
+
+        // Play celebratory chime if game has Brilliant or True Brilliant
+        const hasBrilliant = finalEvaluated.some(
+          (m) => m.classification === 'true_brilliant' || m.classification === 'brilliant'
+        );
+        if (hasBrilliant) soundEngine.play('brilliant');
+
+        // Persist analyzed game record locally
+        const chess = new Chess(initialFen);
+        for (const m of moves) {
+          chess.move({ from: m.from, to: m.to, promotion: m.uci[4] });
+        }
+        const record: SavedGameRecord = {
+          id: `game-${Date.now()}`,
+          title: gameMeta.title,
+          whiteName: gameMeta.whiteName,
+          blackName: gameMeta.blackName,
+          whiteElo: gameMeta.whiteElo,
+          blackElo: gameMeta.blackElo,
+          result: gameMeta.result,
+          pgn: chess.pgn(),
+          createdAt: Date.now(),
+          targetDepth: settings.analysisDepth,
+          evaluatedMoves: finalEvaluated,
+          whiteProfile: wProf,
+          blackProfile: bProf,
+        };
+        setSavedGames((prev) => {
+          const next = [record, ...prev].slice(0, 30);
+          saveGames(next);
+          return next;
+        });
+      }
+    } finally {
+      setIsAnalyzing(false);
+    }
+  };
+
+  // Cumulative profile saving
+  const handleSaveProfileCumulative = (incoming: PlayerStyleProfile) => {
+    setSavedProfiles((prev) => {
+      const idx = prev.findIndex(
+        (p) => p.playerName.toLowerCase() === incoming.playerName.toLowerCase()
+      );
+      let next: PlayerStyleProfile[];
+      if (idx >= 0) {
+        const merged = mergeStyleProfiles(prev[idx], incoming);
+        next = [...prev];
+        next[idx] = merged;
+      } else {
+        next = [{ ...incoming, id: `saved-${Date.now()}` }, ...prev];
+      }
+      saveProfiles(next);
+      return next;
+    });
+  };
+
+  const handleDeleteSavedProfile = (id: string) => {
+    setSavedProfiles((prev) => {
+      const next = prev.filter((p) => p.id !== id);
+      saveProfiles(next);
+      return next;
+    });
+  };
+
+  const handleUseProfileInBot = (profile: PlayerStyleProfile, side: 'w' | 'b') => {
+    const resolvedId =
+      profile.id === currentWhiteProfile?.id
+        ? '__curr_white__'
+        : profile.id === currentBlackProfile?.id
+          ? '__curr_black__'
+          : profile.id;
+
+    setBotConfig((prev) =>
+      side === 'w'
+        ? {
+            ...prev,
+            whiteProfileId: resolvedId,
+            whiteTargetAccuracy: Math.round(profile.calibratedAccuracy),
+          }
+        : {
+            ...prev,
+            blackProfileId: resolvedId,
+            blackTargetAccuracy: Math.round(profile.calibratedAccuracy),
+          }
+    );
+    setActiveTab('bots');
+  };
+
+  const handleContinueWithBotsFromCurrent = () => {
+    stopRunningAnalysis();
+    const turn = currentChess.turn();
+    // Pre-populate profiles if analyzed
+    setBotConfig((prev) => ({
+      ...prev,
+      enabledWhite: turn === 'w',
+      enabledBlack: turn === 'b',
+      whiteProfileId: currentWhiteProfile ? '__curr_white__' : prev.whiteProfileId,
+      blackProfileId: currentBlackProfile ? '__curr_black__' : prev.blackProfileId,
+      whiteTargetAccuracy: currentWhiteProfile
+        ? Math.round(currentWhiteProfile.calibratedAccuracy)
+        : prev.whiteTargetAccuracy,
+      blackTargetAccuracy: currentBlackProfile
+        ? Math.round(currentBlackProfile.calibratedAccuracy)
+        : prev.blackTargetAccuracy,
+    }));
+    setActiveTab('bots');
+  };
+
+  const triggerSingleBotMove = useCallback(async () => {
+    if (isBotThinking || currentChess.isGameOver() || isThreefoldRepetition) return;
+    setIsBotThinking(true);
+    try {
+      const side = currentChess.turn();
+      const allProfiles = [
+        ...(currentWhiteProfile ? [{ ...currentWhiteProfile, id: '__curr_white__' }] : []),
+        ...(currentBlackProfile ? [{ ...currentBlackProfile, id: '__curr_black__' }] : []),
+        ...savedProfiles,
+      ];
+      const activePly =
+        isInVariation && variationAnchorPly !== null ? variationAnchorPly + variationStep : currentPly;
+
+      const decision = await chooseAdaptiveBotMove({
+        fen: currentFen,
+        side,
+        botConfig,
+        dbConfig,
+        profiles: allProfiles,
+        plyNumber: activePly + 1,
+        recentFens,
+      });
+
+      if (decision.bookExhausted && botConfig.useOpeningBookFromDb) {
+        setBookStatusMessage(
+          'Выход за пределы базы — теория закончилась. Бот переключился на движок.'
+        );
+      } else if (decision.source === 'database') {
+        setBookStatusMessage(
+          `Внутри дебютной базы (${decision.openingName || 'Теория'} · ${decision.bookGamesCount?.toLocaleString('ru-RU')} партий).`
+        );
+      }
+
+      const from = decision.uci.slice(0, 2);
+      const to = decision.uci.slice(2, 4);
+      const promo = decision.uci.length > 4 ? decision.uci[4] : undefined;
+      applyMoveOnBoard(from, to, promo);
+
+      setBotLog((prev) => [
+        `Ход ${Math.floor(activePly / 2) + 1}${side === 'w' ? '.' : '...'} ${decision.san} — ${decision.explanation}`,
+        ...prev.slice(0, 24),
+      ]);
+    } finally {
+      setIsBotThinking(false);
+    }
+  }, [
+    isBotThinking,
+    currentChess,
+    isThreefoldRepetition,
+    currentWhiteProfile,
+    currentBlackProfile,
+    savedProfiles,
+    isInVariation,
+    variationAnchorPly,
+    variationStep,
+    currentFen,
+    botConfig,
+    dbConfig,
+    currentPly,
+    recentFens,
+    applyMoveOnBoard,
+  ]);
+
+  // Auto-play loop for active bots
+  useEffect(() => {
+    if (isAnalyzing || isBotThinking || currentChess.isGameOver() || isThreefoldRepetition) return;
+    const turn = currentChess.turn();
+    const shouldMove =
+      (turn === 'w' && botConfig.enabledWhite) || (turn === 'b' && botConfig.enabledBlack);
+    if (!shouldMove) return;
+
+    const timer = window.setTimeout(() => {
+      triggerSingleBotMove();
+    }, botConfig.moveDelayMs);
+
+    return () => window.clearTimeout(timer);
+  }, [
+    currentFen,
+    isAnalyzing,
+    isBotThinking,
+    currentChess,
+    isThreefoldRepetition,
+    botConfig.enabledWhite,
+    botConfig.enabledBlack,
+    botConfig.moveDelayMs,
+    triggerSingleBotMove,
+  ]);
+
+  const handleCopyFen = () => {
+    navigator.clipboard?.writeText(currentFen).catch(() => {});
+    setCopiedFen(true);
+    setTimeout(() => setCopiedFen(false), 1500);
+  };
+
+  const turn = currentChess.turn();
+  const isGameOver = currentChess.isGameOver() || isThreefoldRepetition;
+  const gameOverLabel = currentChess.isCheckmate()
+    ? `Мат · Победили ${turn === 'w' ? 'Чёрные' : 'Белые'}`
+    : currentChess.isStalemate()
+      ? 'Пат · Ничья'
+      : isThreefoldRepetition
+        ? 'Ничья · Троекратное повторение'
+        : currentChess.isDraw()
+          ? 'Ничья'
+          : null;
+
+  const isBoardInteractive =
+    !isAnalyzing &&
+    !isBotThinking &&
+    !((turn === 'w' && botConfig.enabledWhite) || (turn === 'b' && botConfig.enabledBlack));
+
+  return (
+    <div className="min-h-screen flex flex-col bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+      {/* 3-Zone Top Bar Contract */}
+      <header className="border-b border-[var(--border-hairline)] bg-[var(--bg-surface)]">
+        <div className="max-w-[1440px] mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-8">
+          {/* Zone 1: Single-line Brand Wordmark */}
+          <button
+            onClick={() => setActiveTab('analysis')}
+            className="font-display text-lg font-extrabold tracking-tight text-[var(--text-primary)] whitespace-nowrap shrink-0"
+          >
+            Ладья Анализ
+          </button>
+
+          {/* Zone 2: 4 Single-line Navigation Links */}
+          <nav className="hidden md:flex items-center gap-6 text-sm font-medium">
+            {(
+              [
+                { id: 'analysis' as ActiveTab, label: 'Анализ партии' },
+                { id: 'profile' as ActiveTab, label: 'Профиль и статы' },
+                { id: 'bots' as ActiveTab, label: 'Адаптивные боты' },
+                { id: 'database' as ActiveTab, label: 'База и дебюты' },
+              ] as const
+            ).map((nav) => (
+              <button
+                key={nav.id}
+                onClick={() => setActiveTab(nav.id)}
+                className={`py-4 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
+                  activeTab === nav.id
+                    ? 'border-[var(--accent-primary)] text-[var(--text-primary)] font-semibold'
+                    : 'border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                {nav.label}
+              </button>
+            ))}
+          </nav>
+
+          {/* Zone 3: 1 Primary Action */}
+          <div className="shrink-0">
+            <button
+              onClick={() => setLoadModalOpen(true)}
+              className="px-4 py-2 rounded-md bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] text-[var(--accent-primary-text)] text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
+            >
+              Загрузить партию
+            </button>
+          </div>
+        </div>
+
+        {/* Mobile Nav Row */}
+        <div className="md:hidden flex items-center gap-2 px-4 pb-2 overflow-x-auto border-t border-[var(--border-hairline)]">
+          {(
+            [
+              { id: 'analysis' as ActiveTab, label: 'Анализ' },
+              { id: 'profile' as ActiveTab, label: 'Профиль' },
+              { id: 'bots' as ActiveTab, label: 'Боты' },
+              { id: 'database' as ActiveTab, label: 'База' },
+            ] as const
+          ).map((nav) => (
+            <button
+              key={nav.id}
+              onClick={() => setActiveTab(nav.id)}
+              className={`px-3 py-1.5 text-xs font-medium whitespace-nowrap rounded ${
+                activeTab === nav.id
+                  ? 'bg-[var(--accent-soft)] text-[var(--text-primary)] font-semibold'
+                  : 'text-[var(--text-muted)]'
+              }`}
+            >
+              {nav.label}
+            </button>
+          ))}
+        </div>
+      </header>
+
+      {/* Workspace Sub-Toolbar */}
+      <div className="border-b border-[var(--border-hairline)] bg-[var(--bg-canvas)]">
+        <div className="max-w-[1440px] mx-auto px-4 sm:px-6 py-2.5 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--text-secondary)] min-w-0">
+            <span className="font-semibold text-[var(--text-primary)] truncate max-w-[300px]">
+              {gameMeta.title}
+            </span>
+            <span aria-hidden="true">·</span>
+            <span>
+              {gameMeta.whiteName}
+              {gameMeta.whiteElo ? ` (${gameMeta.whiteElo})` : ''} — {gameMeta.blackName}
+              {gameMeta.blackElo ? ` (${gameMeta.blackElo})` : ''}
+            </span>
+            <span aria-hidden="true">·</span>
+            <span className="font-mono-num">{gameOverLabel || gameMeta.result}</span>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {savedGames.length > 0 && (
+              <select
+                value=""
+                onChange={(e) => {
+                  const found = savedGames.find((g) => g.id === e.target.value);
+                  if (!found) return;
+                  handleLoadPgn(found.pgn, found.title);
+                  setEvaluatedMoves(found.evaluatedMoves);
+                  setCurrentWhiteProfile(found.whiteProfile || null);
+                  setCurrentBlackProfile(found.blackProfile || null);
+                }}
+                className="px-2.5 py-1.5 rounded border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-xs max-w-[190px]"
+              >
+                <option value="">История ({savedGames.length})</option>
+                {savedGames.map((g) => (
+                  <option key={g.id} value={g.id}>
+                    {g.title}
+                  </option>
+                ))}
+              </select>
+            )}
+
+            <button
+              onClick={() => setOrientation((o) => (o === 'w' ? 'b' : 'w'))}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded border border-[var(--border-hairline)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] text-xs whitespace-nowrap"
+              title="Перевернуть доску (F)"
+            >
+              <ArrowUpDown className="w-3.5 h-3.5" />
+              Доска
+            </button>
+
+            <button
+              onClick={handleCopyFen}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded border border-[var(--border-hairline)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] text-xs whitespace-nowrap"
+              title="Скопировать текущий FEN"
+            >
+              {copiedFen ? <Check className="w-3.5 h-3.5 text-[var(--accent-primary)]" /> : <Copy className="w-3.5 h-3.5" />}
+              FEN
+            </button>
+
+            <button
+              onClick={() =>
+                setSettings((s) => ({ ...s, soundEnabled: !s.soundEnabled }))
+              }
+              className="p-1.5 rounded border border-[var(--border-hairline)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)]"
+              title={settings.soundEnabled ? 'Выключить звук' : 'Включить звук'}
+            >
+              {settings.soundEnabled ? (
+                <Volume2 className="w-4 h-4" />
+              ) : (
+                <VolumeX className="w-4 h-4 text-[var(--text-muted)]" />
+              )}
+            </button>
+
+            <button
+              onClick={() => setSettingsModalOpen(true)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] text-xs font-medium whitespace-nowrap"
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5" />
+              Темы и настройки
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Main Studio Grid */}
+      <main className="flex-1 max-w-[1440px] w-full mx-auto px-4 sm:px-6 py-5">
+        <div className="grid grid-cols-1 lg:grid-cols-[minmax(340px,540px)_1fr] gap-6 items-start">
+          {/* Left Sticky Board Column */}
+          <div className="space-y-2.5 lg:sticky lg:top-4">
+            {/* Top Player Strip */}
+            <div className="flex items-center justify-between px-1 text-xs">
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="font-semibold truncate">
+                  {orientation === 'w' ? gameMeta.blackName : gameMeta.whiteName}
+                </span>
+                {(orientation === 'w' ? gameMeta.blackElo : gameMeta.whiteElo) && (
+                  <span className="font-mono-num text-[var(--text-muted)]">
+                    {orientation === 'w' ? gameMeta.blackElo : gameMeta.whiteElo}
+                  </span>
+                )}
+                {((orientation === 'w' && botConfig.enabledBlack) ||
+                  (orientation === 'b' && botConfig.enabledWhite)) && (
+                  <span className="text-[var(--accent-primary)] font-semibold">· Бот</span>
+                )}
+              </div>
+              <span className="font-mono-num text-[11px] text-[var(--text-muted)]">
+                {turn === (orientation === 'w' ? 'b' : 'w') && !isGameOver ? 'Ход...' : ''}
+              </span>
+            </div>
+
+            {/* Eval Bar + Chessboard */}
+            <div className="flex items-stretch gap-2.5">
+              <div className="py-0.5 flex">
+                <EvalBar
+                  cp={evalBarScore.cp}
+                  mate={evalBarScore.mate}
+                  orientation={orientation}
+                />
+              </div>
+              <div className="flex-1 min-w-0">
+                <ChessBoard
+                  fen={currentFen}
+                  orientation={orientation}
+                  boardTheme={settings.boardTheme}
+                  pieceStyle={settings.pieceStyle}
+                  lastMove={
+                    currentMoveNode
+                      ? { from: currentMoveNode.from, to: currentMoveNode.to }
+                      : null
+                  }
+                  moveClassification={currentEvalNode?.classification ?? null}
+                  arrows={boardArrows}
+                  interactive={isBoardInteractive}
+                  onMove={applyMoveOnBoard}
+                />
+              </div>
+            </div>
+
+            {/* Bottom Player Strip */}
+            <div className="flex items-center justify-between px-1 text-xs">
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="font-semibold truncate">
+                  {orientation === 'w' ? gameMeta.whiteName : gameMeta.blackName}
+                </span>
+                {(orientation === 'w' ? gameMeta.whiteElo : gameMeta.blackElo) && (
+                  <span className="font-mono-num text-[var(--text-muted)]">
+                    {orientation === 'w' ? gameMeta.whiteElo : gameMeta.blackElo}
+                  </span>
+                )}
+                {((orientation === 'w' && botConfig.enabledWhite) ||
+                  (orientation === 'b' && botConfig.enabledBlack)) && (
+                  <span className="text-[var(--accent-primary)] font-semibold">· Бот</span>
+                )}
+              </div>
+              <span className="font-mono-num text-[11px] text-[var(--text-muted)]">
+                {turn === orientation && !isGameOver ? 'Ваш ход' : ''}
+              </span>
+            </div>
+
+            {/* Variation Reminder Strip right under Board */}
+            {isInVariation && (
+              <div className="px-3 py-2 rounded-md border border-[var(--accent-primary)]/40 bg-[var(--accent-soft)] flex items-center justify-between gap-2 text-xs">
+                <div className="flex items-center gap-2 min-w-0">
+                  <GitBranch className="w-3.5 h-3.5 text-[var(--accent-primary)] shrink-0" />
+                  <span className="truncate font-medium text-[var(--text-primary)]">
+                    Проверка варианта · основная партия сохранена
+                  </span>
+                </div>
+                <button
+                  onClick={exitVariation}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] text-white text-[11px] font-semibold shrink-0 whitespace-nowrap"
+                >
+                  <Undo2 className="w-3 h-3" />
+                  Вернуться к партии
+                </button>
+              </div>
+            )}
+
+            {/* Active Book Bot Reminder under Board */}
+            {botConfig.useOpeningBookFromDb && (botConfig.enabledWhite || botConfig.enabledBlack) && (
+              <div className="px-3 py-2 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] flex items-center gap-2 text-xs text-[var(--text-secondary)]">
+                <BookOpen className="w-4 h-4 text-[var(--accent-primary)] shrink-0" />
+                <span className="truncate">
+                  {bookStatusMessage ||
+                    `Активна дебютная библиотека (${dbConfig.minElo}–${dbConfig.maxElo} Elo)`}
+                </span>
+              </div>
+            )}
+          </div>
+
+          {/* Right Workspace Panel */}
+          <div className="min-w-0">
+            {activeTab === 'analysis' && (
+              <div className="lg:h-[calc(100vh-140px)] min-h-[540px]">
+                <AnalysisPanel
+                  moves={moves}
+                  evaluatedMoves={evaluatedMoves}
+                  currentPly={currentPly}
+                  onSelectPly={setCurrentPly}
+                  onPlayUciMove={(uci) => {
+                    if (uci.length < 4) return;
+                    applyMoveOnBoard(uci.slice(0, 2), uci.slice(2, 4), uci.length > 4 ? uci[4] : undefined);
+                  }}
+                  isAnalyzing={isAnalyzing}
+                  analysisProgress={analysisProgress}
+                  targetDepth={settings.analysisDepth}
+                  liveLines={liveLines}
+                  isLiveEvaluating={isLiveEvaluating}
+                  whiteName={gameMeta.whiteName}
+                  blackName={gameMeta.blackName}
+                  whiteElo={gameMeta.whiteElo}
+                  blackElo={gameMeta.blackElo}
+                  openingTitle={gameMeta.opening}
+                  whiteProfile={currentWhiteProfile}
+                  blackProfile={currentBlackProfile}
+                  onStartAnalysis={handleStartAnalysis}
+                  onCancelAnalysis={stopRunningAnalysis}
+                  onContinueWithBotsFromCurrent={handleContinueWithBotsFromCurrent}
+                  onResetBoard={handleResetBoard}
+                  onOpenProfileTab={() => setActiveTab('profile')}
+                  variationAnchorPly={variationAnchorPly}
+                  variationMoves={variationMoves}
+                  variationStep={variationStep}
+                  variationEvals={variationEvals}
+                  isEvaluatingVariationMove={isEvaluatingVariationMove}
+                  onSelectVariationStep={setVariationStep}
+                  onExitVariation={exitVariation}
+                  onExportPgn={handleExportPgn}
+                />
+              </div>
+            )}
+
+            {activeTab === 'profile' && (
+              <ProfilePanel
+                currentWhiteProfile={currentWhiteProfile}
+                currentBlackProfile={currentBlackProfile}
+                savedProfiles={savedProfiles}
+                onSaveProfileCumulative={handleSaveProfileCumulative}
+                onDeleteSavedProfile={handleDeleteSavedProfile}
+                onUseInBot={handleUseProfileInBot}
+              />
+            )}
+
+            {activeTab === 'bots' && (
+              <BotsPanel
+                botConfig={botConfig}
+                onChangeBotConfig={setBotConfig}
+                profiles={savedProfiles}
+                currentWhiteProfile={currentWhiteProfile}
+                currentBlackProfile={currentBlackProfile}
+                dbConfig={dbConfig}
+                isBotThinking={isBotThinking}
+                bookStatusMessage={bookStatusMessage}
+                botLog={botLog}
+                turn={turn}
+                isGameOver={isGameOver}
+                onTriggerBotMoveNow={triggerSingleBotMove}
+                onStopBots={() =>
+                  setBotConfig((b) => ({ ...b, enabledWhite: false, enabledBlack: false }))
+                }
+              />
+            )}
+
+            {activeTab === 'database' && (
+              <DatabasePanel
+                currentFen={currentFen}
+                dbConfig={dbConfig}
+                onChangeDbConfig={setDbConfig}
+                onPlayExplorerMove={(uci) => {
+                  const from = uci.slice(0, 2);
+                  const to = uci.slice(2, 4);
+                  const promo = uci.length > 4 ? uci[4] : undefined;
+                  applyMoveOnBoard(from, to, promo);
+                }}
+                onLoadPgn={(pgn, title) => {
+                  handleLoadPgn(pgn, title);
+                  setActiveTab('analysis');
+                }}
+                onEnableBookBot={() => {
+                  setBotConfig((b) => ({
+                    ...b,
+                    useOpeningBookFromDb: true,
+                    enabledBlack: orientation === 'w',
+                    enabledWhite: orientation === 'b',
+                  }));
+                  setActiveTab('bots');
+                }}
+              />
+            )}
+          </div>
+        </div>
+      </main>
+
+      <LoadGameModal
+        open={loadModalOpen}
+        onClose={() => setLoadModalOpen(false)}
+        onLoadPgn={(pgn, title) => {
+          handleLoadPgn(pgn, title);
+          setActiveTab('analysis');
+        }}
+        onLoadFen={(fen) => {
+          handleLoadFen(fen);
+          setActiveTab('analysis');
+        }}
+      />
+
+      <SettingsModal
+        open={settingsModalOpen}
+        onClose={() => setSettingsModalOpen(false)}
+        settings={settings}
+        onChangeSettings={setSettings}
+        onDataImported={() => {
+          setSettings(loadSettings());
+          setDbConfig(loadDbConfig());
+          setSavedProfiles(loadSavedProfiles());
+          setSavedGames(loadSavedGames());
+        }}
+      />
+    </div>
+  );
+}

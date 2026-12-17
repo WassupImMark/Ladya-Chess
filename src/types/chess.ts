@@ -1,0 +1,276 @@
+export type UiTheme = 'studio-dark' | 'slate-minimal' | 'analytical-light';
+export type BoardTheme = 'emerald' | 'walnut' | 'tournament-blue' | 'graphite';
+export type PieceStyle = 'cburnett' | 'merida' | 'alpha' | 'california';
+
+export type MoveClass =
+  | 'true_brilliant'
+  | 'brilliant'
+  | 'tactical_shot'
+  | 'quiet_move'
+  | 'great'
+  | 'best'
+  | 'theory'
+  | 'solid'
+  | 'good'
+  | 'inaccuracy'
+  | 'mistake'
+  | 'blunder'
+  | 'missed_opportunity'
+  | 'missed_win';
+
+export interface MoveClassMeta {
+  id: MoveClass;
+  label: string;
+  shortDesc: string;
+  symbol: string;
+  color: string;
+  bgSoft: string;
+  order: number;
+}
+
+export interface VariationNode {
+  plyInBranch: number;
+  moveNumber: number;
+  color: 'w' | 'b';
+  san: string;
+  uci: string;
+  from: string;
+  to: string;
+  fenBefore: string;
+  fenAfter: string;
+}
+
+export interface EngineLine {
+  multipv: number;
+  depth: number;
+  /** Score normalized from White's perspective in centipawns */
+  cp: number;
+  /** Mate in N moves from White's perspective (+ white mates, - black mates) */
+  mate: number | null;
+  pvUci: string[];
+  pvSan: string[];
+}
+
+export interface EvaluatedMove {
+  ply: number;
+  moveNumber: number;
+  color: 'w' | 'b';
+  san: string;
+  uci: string;
+  from: string;
+  to: string;
+  fenBefore: string;
+  fenAfter: string;
+  /** Eval before move from White perspective */
+  evalBeforeCp: number;
+  mateBefore: number | null;
+  /** Eval after move from White perspective */
+  evalAfterCp: number;
+  mateAfter: number | null;
+  /** Mover's win probability before and after (0..100) */
+  winProbBefore: number;
+  winProbAfter: number;
+  winProbLoss: number;
+  /** Best engine move available before this move */
+  bestMoveUci: string;
+  bestMoveSan: string;
+  bestWinProb: number;
+  /** Top PV lines evaluated before this move */
+  linesBefore: EngineLine[];
+  /** Complexity score 0..100 of the position before the move */
+  complexity: number;
+  /** Pass depth reached for this ply */
+  depth: number;
+  isSecondPassRefined: boolean;
+  classification: MoveClass;
+  /** Explanation for brilliant / true brilliant / missed win */
+  reason?: string;
+}
+
+export type TraitKey =
+  | 'exchangeAppetite'
+  | 'pawnStructureCare'
+  | 'earlyCastling'
+  | 'nonObviousTactics'
+  | 'tacticalDepth'
+  | 'kingAggression'
+  | 'complexityComposure'
+  | 'blunderComplexity'
+  | 'endgameTechnique'
+  | 'openingDiscipline'
+  | 'pieceActivity'
+  | 'sacrificialBoldness'
+  | 'defensiveResilience'
+  | 'advantageConversion'
+  | 'initiativeDrive'
+  | 'calculationConsistency';
+
+export interface TraitMetric {
+  key: TraitKey;
+  label: string;
+  description: string;
+  /** 0..100 or null when insufficient data */
+  value: number | null;
+  /** Number of relevant moves/positions observed */
+  samples: number;
+  /** Minimum samples needed for reliable assessment */
+  minSamples: number;
+  botEffectHint: string;
+}
+
+export interface PhaseAccuracies {
+  opening: number | null;
+  middlegame: number | null;
+  endgame: number | null;
+}
+
+export interface PlayerStyleProfile {
+  id: string;
+  playerName: string;
+  gamesCount: number;
+  updatedAt: number;
+  /** Raw accuracy 0..100 */
+  rawAccuracy: number;
+  /** Calibrated accuracy factoring opponent blunders and position sharpness */
+  calibratedAccuracy: number;
+  /** Opponent average blunder/mistake rate observed against this player */
+  opponentAccuracyAvg: number;
+  /** Estimated game performance Elo based on precision, complexity, and blunders */
+  estimatedElo: number;
+  /** Phase-by-phase accuracy breakdown (Chessis style) */
+  phaseAccuracies: PhaseAccuracies;
+  /** Estimated accuracy drop from enforcing stylistic habits (compensated by bots) */
+  styleAccuracyOffset: number;
+  /** Dynamic title earned from dominant traits */
+  title: string;
+  titleSubtitle: string;
+  traits: Record<TraitKey, TraitMetric>;
+  moveCounts: Record<MoveClass, number>;
+}
+
+export interface BotConfig {
+  enabledWhite: boolean;
+  enabledBlack: boolean;
+  whiteProfileId: string | 'custom';
+  blackProfileId: string | 'custom';
+  customWhiteTraits: Record<TraitKey, number>;
+  customBlackTraits: Record<TraitKey, number>;
+  whiteTargetAccuracy: number;
+  blackTargetAccuracy: number;
+  compensateStylePenalty: boolean;
+  /** Use selected online database's most frequent move while games remain */
+  useOpeningBookFromDb: boolean;
+  bookMoveMode: 'most_popular' | 'weighted_top3';
+  moveDelayMs: number;
+}
+
+export type DbSource = 'masters' | 'local' | 'lichess' | 'player';
+
+export type TimeSpeed =
+  | 'ultraBullet'
+  | 'bullet'
+  | 'blitz'
+  | 'rapid'
+  | 'classical'
+  | 'correspondence';
+
+export interface DatabaseQueryConfig {
+  source: DbSource;
+  minElo: number;
+  maxElo: number;
+  sinceYear: number;
+  untilYear: number;
+  speeds: TimeSpeed[];
+  maxMoves: number;
+  minGamesThreshold: number;
+  playerUsername: string;
+  playerColor: 'white' | 'black';
+}
+
+export interface ExplorerMoveStat {
+  uci: string;
+  san: string;
+  white: number;
+  draws: number;
+  black: number;
+  total: number;
+  averageRating?: number;
+}
+
+export interface ExplorerGameRef {
+  id: string;
+  winner: 'white' | 'black' | null;
+  white: { name: string; rating: number };
+  black: { name: string; rating: number };
+  year?: number;
+  month?: string;
+  speed?: string;
+}
+
+export interface ExplorerResponse {
+  white: number;
+  draws: number;
+  black: number;
+  totalGames: number;
+  opening?: {
+    eco: string;
+    name: string;
+  };
+  moves: ExplorerMoveStat[];
+  topGames: ExplorerGameRef[];
+  recentGames: ExplorerGameRef[];
+}
+
+export interface ImportedPlayerGame {
+  id: string;
+  platform: 'lichess' | 'chesscom';
+  white: string;
+  black: string;
+  whiteElo?: number;
+  blackElo?: number;
+  result: string;
+  speed?: string;
+  date?: string;
+  opening?: string;
+  pgn: string;
+}
+
+export interface SavedGameRecord {
+  id: string;
+  title: string;
+  whiteName: string;
+  blackName: string;
+  whiteElo?: number;
+  blackElo?: number;
+  result: string;
+  pgn: string;
+  createdAt: number;
+  targetDepth: number;
+  evaluatedMoves: EvaluatedMove[];
+  whiteProfile?: PlayerStyleProfile;
+  blackProfile?: PlayerStyleProfile;
+}
+
+export interface NativeEngineStatus {
+  available: boolean;
+  engineName: string | null;
+  binaryPathConfigured: boolean;
+  threads: number;
+  maxThreads: number;
+  hashMb: number;
+}
+
+export interface AppSettings {
+  uiTheme: UiTheme;
+  boardTheme: BoardTheme;
+  pieceStyle: PieceStyle;
+  analysisDepth: number;
+  multiPv: number;
+  soundEnabled: boolean;
+  showBestMoveArrow: boolean;
+  showThreatArrows: boolean;
+  nativeThreads?: number;
+  nativeHashMb?: number;
+}
+
+export type ActiveTab = 'analysis' | 'profile' | 'bots' | 'database';

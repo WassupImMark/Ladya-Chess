@@ -1,0 +1,114 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root,
+[data-ui-theme="studio-dark"] {
+  --bg-canvas: #161512;
+  --bg-surface: #21201d;
+  --bg-surface-alt: #292724;
+  --bg-hover: #32302c;
+  --border-hairline: rgba(255, 255, 255, 0.09);
+  --border-strong: rgba(255, 255, 255, 0.16);
+  --text-primary: #f3f1ed;
+  --text-secondary: #b5b0a6;
+  --text-muted: #847e74;
+  --accent-primary: #2e9e5b;
+  --accent-primary-hover: #26844b;
+  --accent-primary-text: #ffffff;
+  --accent-soft: rgba(46, 158, 91, 0.14);
+  --eval-white: #f5f3ef;
+  --eval-black: #22201d;
+}
+
+[data-ui-theme="slate-minimal"] {
+  --bg-canvas: #0f172a;
+  --bg-surface: #182234;
+  --bg-surface-alt: #1f2b40;
+  --bg-hover: #27354d;
+  --border-hairline: rgba(148, 163, 184, 0.14);
+  --border-strong: rgba(148, 163, 184, 0.24);
+  --text-primary: #f1f5f9;
+  --text-secondary: #cbd5e1;
+  --text-muted: #8b9bb0;
+  --accent-primary: #0ea5e9;
+  --accent-primary-hover: #0284c7;
+  --accent-primary-text: #ffffff;
+  --accent-soft: rgba(14, 165, 233, 0.15);
+  --eval-white: #f8fafc;
+  --eval-black: #0b1120;
+}
+
+[data-ui-theme="analytical-light"] {
+  --bg-canvas: #f4f4f1;
+  --bg-surface: #ffffff;
+  --bg-surface-alt: #eae9e4;
+  --bg-hover: #e1e0da;
+  --border-hairline: rgba(28, 25, 23, 0.1);
+  --border-strong: rgba(28, 25, 23, 0.18);
+  --text-primary: #1c1917;
+  --text-secondary: #57534e;
+  --text-muted: #78716c;
+  --accent-primary: #1f7a44;
+  --accent-primary-hover: #186336;
+  --accent-primary-text: #ffffff;
+  --accent-soft: rgba(31, 122, 68, 0.11);
+  --eval-white: #ffffff;
+  --eval-black: #292524;
+}
+
+@layer base {
+  html,
+  body {
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+    font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    -webkit-font-smoothing: antialiased;
+    margin: 0;
+  }
+
+  h1,
+  h2,
+  h3,
+  .font-display {
+    font-family: "Manrope", "Plus Jakarta Sans", sans-serif;
+    text-wrap: balance;
+  }
+
+  .font-mono-num {
+    font-family: "JetBrains Mono", monospace;
+    font-variant-numeric: tabular-nums;
+  }
+
+  button:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible {
+    outline: 2px solid var(--accent-primary);
+    outline-offset: 2px;
+  }
+}
+
+/* Smooth custom scrollbar for move lists & tables */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 3px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}

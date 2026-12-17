@@ -1,0 +1,285 @@
+import React, { useState } from 'react';
+import { Bot, Trash2, ChevronDown, ChevronUp, UserCheck } from 'lucide-react';
+import { PlayerStyleProfile, TraitKey } from '../types/chess';
+import { MOVE_CLASS_META, ORDERED_MOVE_CLASSES } from '../utils/classifications';
+import {
+  ALL_TRAIT_KEYS,
+  TRAIT_CATEGORY_LABELS,
+  TRAIT_DEFINITIONS,
+} from '../utils/styleEngine';
+
+interface ProfilePanelProps {
+  currentWhiteProfile: PlayerStyleProfile | null;
+  currentBlackProfile: PlayerStyleProfile | null;
+  savedProfiles: PlayerStyleProfile[];
+  onSaveProfileCumulative: (profile: PlayerStyleProfile) => void;
+  onDeleteSavedProfile: (id: string) => void;
+  onUseInBot: (profile: PlayerStyleProfile, side: 'w' | 'b') => void;
+}
+
+const CATEGORIES: Array<'tactics' | 'positional' | 'psychology' | 'phases'> = [
+  'tactics',
+  'positional',
+  'psychology',
+  'phases',
+];
+
+const ProfileCard: React.FC<{
+  profile: PlayerStyleProfile;
+  sideLabel: string;
+  onSaveCumulative?: () => void;
+  onSendToBot: (side: 'w' | 'b') => void;
+  defaultExpanded?: boolean;
+}> = ({ profile, sideLabel, onSaveCumulative, onSendToBot, defaultExpanded = false }) => {
+  const [expanded, setExpanded] = useState(defaultExpanded);
+
+  return (
+    <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-5 space-y-4">
+      <div className="flex flex-wrap items-start justify-between gap-4">
+        <div className="space-y-1">
+          <div className="text-xs text-[var(--text-muted)]">
+            {sideLabel}
+            <span className="mx-1.5">·</span>
+            <span>{profile.playerName}</span>
+            <span className="mx-1.5">·</span>
+            <span className="font-mono-num">Партий в профиле: {profile.gamesCount}</span>
+          </div>
+          <h3 className="text-xl font-bold text-[var(--text-primary)]">{profile.title}</h3>
+          <p className="text-xs text-[var(--text-secondary)] max-w-xl leading-relaxed">
+            {profile.titleSubtitle}
+          </p>
+        </div>
+
+        <div className="flex items-center gap-6 shrink-0">
+          <div className="text-right">
+            <div className="text-[11px] text-[var(--text-muted)]">Оцен. рейтинг партии</div>
+            <div className="text-2xl font-bold font-mono-num text-[var(--text-primary)]">
+              ~{profile.estimatedElo}
+            </div>
+            <div className="text-[11px] text-[var(--text-muted)] font-mono-num">
+              Деб: {profile.phaseAccuracies?.opening ?? '—'}% · Мит: {profile.phaseAccuracies?.middlegame ?? '—'}% · Энд: {profile.phaseAccuracies?.endgame ?? '—'}%
+            </div>
+          </div>
+
+          <div className="text-right pl-5 border-l border-[var(--border-hairline)]">
+            <div className="text-[11px] text-[var(--text-muted)]">Калиброванная точность</div>
+            <div className="text-2xl font-bold font-mono-num text-[var(--accent-primary)]">
+              {profile.calibratedAccuracy}%
+            </div>
+            <div className="text-[11px] text-[var(--text-muted)] font-mono-num">
+              Сырая: {profile.rawAccuracy}% · Оппонент: {profile.opponentAccuracyAvg}%
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Compact Move Class Summary */}
+      <div className="grid grid-cols-3 sm:grid-cols-6 gap-2 pt-2 border-t border-[var(--border-hairline)]">
+        {ORDERED_MOVE_CLASSES.filter((c) => (profile.moveCounts[c] || 0) > 0).map((cls) => {
+          const meta = MOVE_CLASS_META[cls];
+          return (
+            <div
+              key={cls}
+              className="flex items-center justify-between px-2.5 py-1.5 rounded bg-[var(--bg-surface-alt)] text-xs"
+              title={meta.shortDesc}
+            >
+              <span className="truncate flex items-center gap-1.5">
+                <span className="font-mono-num font-bold" style={{ color: meta.color }}>
+                  {meta.symbol}
+                </span>
+                <span className="text-[var(--text-secondary)] truncate">{meta.label}</span>
+              </span>
+              <span className="font-mono-num font-bold ml-1">{profile.moveCounts[cls]}</span>
+            </div>
+          );
+        })}
+      </div>
+
+      {/* Quick Actions */}
+      <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-[var(--border-hairline)]">
+        <button
+          onClick={() => setExpanded((v) => !v)}
+          className="inline-flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)] hover:text-[var(--accent-primary)] transition-colors"
+        >
+          {expanded ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+          {expanded ? 'Скрыть подробные характеристики' : `Показать все ${ALL_TRAIT_KEYS.length} характеристик стиля`}
+        </button>
+
+        <div className="flex flex-wrap items-center gap-2">
+          {onSaveCumulative && (
+            <button
+              onClick={onSaveCumulative}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface-alt)] hover:bg-[var(--bg-hover)] text-xs font-medium"
+            >
+              <UserCheck className="w-3.5 h-3.5" />
+              Добавить в накопительный профиль
+            </button>
+          )}
+          <button
+            onClick={() => onSendToBot('w')}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] text-white text-xs font-semibold"
+          >
+            <Bot className="w-3.5 h-3.5" />
+            В бота (Белые)
+          </button>
+          <button
+            onClick={() => onSendToBot('b')}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface-alt)] hover:bg-[var(--bg-hover)] text-xs font-semibold"
+          >
+            <Bot className="w-3.5 h-3.5" />
+            В бота (Чёрные)
+          </button>
+        </div>
+      </div>
+
+      {/* Expanded Full 16-Trait Matrix Grouped by Category */}
+      {expanded && (
+        <div className="pt-3 border-t border-[var(--border-hairline)] space-y-5">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--text-muted)]">
+            <span>Детальные характеристики поведения за доской ({ALL_TRAIT_KEYS.length} параметров)</span>
+            <span className="font-mono-num">
+              Компенсация точности для бота: +{profile.styleAccuracyOffset}%
+            </span>
+          </div>
+
+          {CATEGORIES.map((cat) => {
+            const catKeys = ALL_TRAIT_KEYS.filter((k) => TRAIT_DEFINITIONS[k].category === cat);
+            return (
+              <div key={cat} className="space-y-2.5">
+                <div className="text-xs font-bold text-[var(--text-primary)]">
+                  {TRAIT_CATEGORY_LABELS[cat]}
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  {catKeys.map((key: TraitKey) => {
+                    const trait = profile.traits[key];
+                    if (!trait) return null;
+                    const isMissing = trait.value === null;
+                    return (
+                      <div
+                        key={key}
+                        className="p-3 rounded-md bg-[var(--bg-surface-alt)] border border-[var(--border-hairline)] space-y-1.5"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-semibold text-[var(--text-primary)]">
+                            {trait.label}
+                          </span>
+                          {isMissing ? (
+                            <span className="text-[11px] font-medium text-amber-400">
+                              Недостаточно данных ({trait.samples}/{trait.minSamples})
+                            </span>
+                          ) : (
+                            <span className="text-xs font-bold font-mono-num text-[var(--accent-primary)]">
+                              {trait.value} / 100
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="h-1.5 w-full rounded-full bg-black/25 overflow-hidden">
+                          <div
+                            className="h-full transition-all duration-300"
+                            style={{
+                              width: isMissing ? '0%' : `${trait.value}%`,
+                              backgroundColor: 'var(--accent-primary)',
+                            }}
+                          />
+                        </div>
+
+                        <p className="text-[11px] text-[var(--text-muted)] leading-snug">
+                          {trait.description}
+                        </p>
+                        <p className="text-[11px] text-[var(--text-secondary)]">
+                          Влияние на бота: {trait.botEffectHint}
+                        </p>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+};
+
+export const ProfilePanel: React.FC<ProfilePanelProps> = ({
+  currentWhiteProfile,
+  currentBlackProfile,
+  savedProfiles,
+  onSaveProfileCumulative,
+  onDeleteSavedProfile,
+  onUseInBot,
+}) => {
+  return (
+    <div className="space-y-6">
+      <div className="space-y-1">
+        <h2 className="text-xl font-bold">Профиль стиля, титул, оценка Elo и характеристики</h2>
+        <p className="text-xs text-[var(--text-secondary)]">
+          16 характеристик по тактике, жертвам, защите, реализации, структуре и фазам партии с примерной оценкой рейтинговой силы (~Elo) и поправкой на игру соперника. Короткие фазы помечаются как «Недостаточно данных».
+        </p>
+      </div>
+
+      {currentWhiteProfile && currentBlackProfile ? (
+        <div className="space-y-4">
+          <ProfileCard
+            profile={currentWhiteProfile}
+            sideLabel="Белые в текущей партии"
+            defaultExpanded={true}
+            onSaveCumulative={() => onSaveProfileCumulative(currentWhiteProfile)}
+            onSendToBot={(side) => onUseInBot(currentWhiteProfile, side)}
+          />
+          <ProfileCard
+            profile={currentBlackProfile}
+            sideLabel="Чёрные в текущей партии"
+            defaultExpanded={false}
+            onSaveCumulative={() => onSaveProfileCumulative(currentBlackProfile)}
+            onSendToBot={(side) => onUseInBot(currentBlackProfile, side)}
+          />
+        </div>
+      ) : (
+        <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-6 text-center space-y-2">
+          <div className="text-sm font-semibold">Текущая партия ещё не проанализирована</div>
+          <p className="text-xs text-[var(--text-muted)]">
+            Перейдите во вкладку «Анализ партии» и запустите двухпроходный разбор Stockfish, чтобы получить титул, оценку Elo и 16 характеристик стиля.
+          </p>
+        </div>
+      )}
+
+      {/* Cumulative Saved Profiles */}
+      <div className="space-y-3 pt-2">
+        <div className="flex items-center justify-between">
+          <h3 className="text-base font-bold">Накопительные профили игроков</h3>
+          <span className="text-xs text-[var(--text-muted)] font-mono-num">
+            Сохранено: {savedProfiles.length}
+          </span>
+        </div>
+
+        {savedProfiles.length === 0 ? (
+          <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-5 text-xs text-[var(--text-muted)]">
+            Нажмите «Добавить в накопительный профиль» на карточке игрока выше — новые партии того же ника будут взвешенно объединяться, уточняя все 16 характеристик и оценку Elo.
+          </div>
+        ) : (
+          <div className="space-y-4">
+            {savedProfiles.map((p) => (
+              <div key={p.id} className="relative">
+                <button
+                  onClick={() => onDeleteSavedProfile(p.id)}
+                  title="Удалить профиль"
+                  className="absolute top-4 right-4 p-1.5 rounded text-[var(--text-muted)] hover:text-red-400 hover:bg-[var(--bg-hover)] z-10"
+                >
+                  <Trash2 className="w-4 h-4" />
+                </button>
+                <ProfileCard
+                  profile={p}
+                  sideLabel="Накопительный профиль"
+                  onSendToBot={(side) => onUseInBot(p, side)}
+                />
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};
