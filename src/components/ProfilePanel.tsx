@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Bot, Trash2, ChevronDown, ChevronUp, UserCheck, Pencil, Check, X } from 'lucide-react';
+import { Bot, Trash2, ChevronDown, ChevronUp, UserCheck, Pencil, Check, X, History } from 'lucide-react';
 import { PlayerStyleProfile, TraitKey } from '../types/chess';
 import { MOVE_CLASS_META, ORDERED_MOVE_CLASSES } from '../utils/classifications';
 import {
@@ -12,8 +12,9 @@ interface ProfilePanelProps {
   currentWhiteProfile: PlayerStyleProfile | null;
   currentBlackProfile: PlayerStyleProfile | null;
   savedProfiles: PlayerStyleProfile[];
-  onSaveProfileCumulative: (profile: PlayerStyleProfile) => void;
+  onSaveProfileCumulative: (profile: PlayerStyleProfile, side: 'w' | 'b') => void;
   onDeleteSavedProfile: (id: string) => void;
+  onDeleteContribution: (profileId: string, contributionId: string) => void;
   onRenameProfile: (
     profile: PlayerStyleProfile,
     newName: string,
@@ -33,13 +34,28 @@ const ProfileCard: React.FC<{
   profile: PlayerStyleProfile;
   sideLabel: string;
   onSaveCumulative?: () => void;
+  onDeleteContribution?: (contributionId: string) => void;
   onRename: (newName: string) => void;
   onSendToBot: (side: 'w' | 'b') => void;
   defaultExpanded?: boolean;
-}> = ({ profile, sideLabel, onSaveCumulative, onRename, onSendToBot, defaultExpanded = false }) => {
+}> = ({
+  profile,
+  sideLabel,
+  onSaveCumulative,
+  onDeleteContribution,
+  onRename,
+  onSendToBot,
+  defaultExpanded = false,
+}) => {
   const [expanded, setExpanded] = useState(defaultExpanded);
+  const [showGames, setShowGames] = useState(
+    Boolean(onDeleteContribution && (profile.gameContributions?.length ?? 0) <= 6)
+  );
+  const [justSaved, setJustSaved] = useState(false);
   const [isRenaming, setIsRenaming] = useState(false);
   const [draftName, setDraftName] = useState(profile.playerName);
+
+  const contributions = profile.gameContributions || [];
 
   const commitRename = () => {
     const clean = draftName.trim();
@@ -170,22 +186,44 @@ const ProfileCard: React.FC<{
 
       {/* Quick Actions */}
       <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-[var(--border-hairline)]">
-        <button
-          onClick={() => setExpanded((v) => !v)}
-          className="inline-flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)] hover:text-[var(--accent-primary)] transition-colors"
-        >
-          {expanded ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
-          {expanded ? 'Скрыть подробные характеристики' : `Показать все ${ALL_TRAIT_KEYS.length} характеристик стиля`}
-        </button>
+        <div className="flex flex-wrap items-center gap-4">
+          <button
+            onClick={() => setExpanded((v) => !v)}
+            className="inline-flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)] hover:text-[var(--accent-primary)] transition-colors"
+          >
+            {expanded ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+            {expanded ? 'Скрыть 16 характеристик' : `Все ${ALL_TRAIT_KEYS.length} характеристик`}
+          </button>
+
+          {onDeleteContribution && (contributions.length > 0 || profile.legacyAggregate || profile.gamesCount > 1) && (
+            <button
+              onClick={() => setShowGames((v) => !v)}
+              className="inline-flex items-center gap-1.5 text-xs font-semibold text-[var(--text-secondary)] hover:text-[var(--accent-primary)] transition-colors"
+            >
+              <History className="w-3.5 h-3.5" />
+              {showGames
+                ? `Скрыть партии (${profile.gamesCount})`
+                : `Партии в профиле (${profile.gamesCount})`}
+            </button>
+          )}
+        </div>
 
         <div className="flex flex-wrap items-center gap-2">
           {onSaveCumulative && (
             <button
-              onClick={onSaveCumulative}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface-alt)] hover:bg-[var(--bg-hover)] text-xs font-medium"
+              onClick={() => {
+                onSaveCumulative();
+                setJustSaved(true);
+                window.setTimeout(() => setJustSaved(false), 1600);
+              }}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border text-xs font-medium transition-colors ${
+                justSaved
+                  ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-300'
+                  : 'border-[var(--border-strong)] bg-[var(--bg-surface-alt)] hover:bg-[var(--bg-hover)]'
+              }`}
             >
-              <UserCheck className="w-3.5 h-3.5" />
-              Добавить в накопительный профиль
+              {justSaved ? <Check className="w-3.5 h-3.5" /> : <UserCheck className="w-3.5 h-3.5" />}
+              {justSaved ? 'Добавлено в профиль' : 'Добавить в накопительный профиль'}
             </button>
           )}
           <button
@@ -204,6 +242,68 @@ const ProfileCard: React.FC<{
           </button>
         </div>
       </div>
+
+      {/* Contributed Games List with Per-Game Removal */}
+      {onDeleteContribution && showGames && (
+        <div className="pt-3 border-t border-[var(--border-hairline)] space-y-2">
+          <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)]">
+            <span>Партии в накопительной статистике (удаление мгновенно пересчитает все статы и Elo)</span>
+          </div>
+
+          {contributions.length > 0 ? (
+            <div className="divide-y divide-[var(--border-hairline)] rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface-alt)]">
+              {contributions.map((c) => (
+                <div
+                  key={c.contributionId}
+                  className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs"
+                >
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span
+                      className={`w-2.5 h-2.5 rounded-sm border border-black/30 shrink-0 ${
+                        c.color === 'w' ? 'bg-neutral-100' : 'bg-neutral-800'
+                      }`}
+                      title={c.color === 'w' ? 'Белые' : 'Чёрные'}
+                    />
+                    <span className="font-medium text-[var(--text-primary)] truncate">
+                      {c.gameTitle}
+                    </span>
+                    {c.opponentName && !c.gameTitle.toLowerCase().includes(c.opponentName.toLowerCase()) && (
+                      <span className="text-[11px] text-[var(--text-muted)] truncate">
+                        · против {c.opponentName}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="flex items-center gap-3 shrink-0">
+                    <span className="font-mono-num text-[11px] text-[var(--text-secondary)]">
+                      {c.calibratedAccuracy}% · Сила ~{c.literalElo ?? c.estimatedElo}{' '}
+                      <span className="text-[var(--text-muted)]">(база ~{c.estimatedElo})</span>
+                    </span>
+                    <button
+                      onClick={() => onDeleteContribution(c.contributionId)}
+                      title="Удалить эту партию из накопительного профиля и пересчитать"
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded border border-[var(--border-hairline)] hover:border-red-500/40 hover:bg-red-500/15 text-[11px] text-[var(--text-muted)] hover:text-red-300 transition-colors"
+                    >
+                      <Trash2 className="w-3 h-3" />
+                      Удалить
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div className="px-3 py-2 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface-alt)] text-[11px] text-[var(--text-muted)]">
+              Ранее объединено {profile.gamesCount} партий до появления списка. Новые добавленные партии будут отображаться здесь и удаляться по одной.
+            </div>
+          )}
+
+          {profile.legacyAggregate && profile.legacyAggregate.gamesCount > 0 && (
+            <div className="text-[11px] text-[var(--text-muted)]">
+              + {profile.legacyAggregate.gamesCount} ранних партий, добавленных до обновления списка (их можно сбросить только удалением всего профиля).
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Expanded Full 16-Trait Matrix Grouped by Category */}
       {expanded && (
@@ -284,6 +384,7 @@ export const ProfilePanel: React.FC<ProfilePanelProps> = ({
   savedProfiles,
   onSaveProfileCumulative,
   onDeleteSavedProfile,
+  onDeleteContribution,
   onRenameProfile,
   onUseInBot,
 }) => {
@@ -302,7 +403,7 @@ export const ProfilePanel: React.FC<ProfilePanelProps> = ({
             profile={currentWhiteProfile}
             sideLabel="Белые в текущей партии"
             defaultExpanded={true}
-            onSaveCumulative={() => onSaveProfileCumulative(currentWhiteProfile)}
+            onSaveCumulative={() => onSaveProfileCumulative(currentWhiteProfile, 'w')}
             onRename={(newName) => onRenameProfile(currentWhiteProfile, newName, 'current-w')}
             onSendToBot={(side) => onUseInBot(currentWhiteProfile, side)}
           />
@@ -310,7 +411,7 @@ export const ProfilePanel: React.FC<ProfilePanelProps> = ({
             profile={currentBlackProfile}
             sideLabel="Чёрные в текущей партии"
             defaultExpanded={false}
-            onSaveCumulative={() => onSaveProfileCumulative(currentBlackProfile)}
+            onSaveCumulative={() => onSaveProfileCumulative(currentBlackProfile, 'b')}
             onRename={(newName) => onRenameProfile(currentBlackProfile, newName, 'current-b')}
             onSendToBot={(side) => onUseInBot(currentBlackProfile, side)}
           />
@@ -343,7 +444,7 @@ export const ProfilePanel: React.FC<ProfilePanelProps> = ({
               <div key={p.id} className="relative">
                 <button
                   onClick={() => onDeleteSavedProfile(p.id)}
-                  title="Удалить профиль"
+                  title="Удалить весь накопительный профиль"
                   className="absolute top-4 right-4 p-1.5 rounded text-[var(--text-muted)] hover:text-red-400 hover:bg-[var(--bg-hover)] z-10"
                 >
                   <Trash2 className="w-4 h-4" />
@@ -351,6 +452,9 @@ export const ProfilePanel: React.FC<ProfilePanelProps> = ({
                 <ProfileCard
                   profile={p}
                   sideLabel="Накопительный профиль"
+                  onDeleteContribution={(contributionId) =>
+                    onDeleteContribution(p.id, contributionId)
+                  }
                   onRename={(newName) => onRenameProfile(p, newName, 'saved')}
                   onSendToBot={(side) => onUseInBot(p, side)}
                 />

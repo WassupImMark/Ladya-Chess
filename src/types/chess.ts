@@ -125,6 +125,37 @@ export interface PhaseAccuracies {
   endgame: number | null;
 }
 
+export interface ProfileGameContribution {
+  contributionId: string;
+  sourceGameId?: string;
+  gameTitle: string;
+  opponentName?: string;
+  color: 'w' | 'b';
+  addedAt: number;
+  pgnElo?: number;
+  rawAccuracy: number;
+  calibratedAccuracy: number;
+  opponentAccuracyAvg: number;
+  estimatedElo: number;
+  literalElo?: number;
+  phaseAccuracies: PhaseAccuracies;
+  traits: Record<TraitKey, TraitMetric>;
+  moveCounts: Record<MoveClass, number>;
+}
+
+export interface ProfileLegacyAggregate {
+  gamesCount: number;
+  pgnElo?: number;
+  rawAccuracy: number;
+  calibratedAccuracy: number;
+  opponentAccuracyAvg: number;
+  estimatedElo: number;
+  literalElo?: number;
+  phaseAccuracies: PhaseAccuracies;
+  traits: Record<TraitKey, TraitMetric>;
+  moveCounts: Record<MoveClass, number>;
+}
+
 export interface PlayerStyleProfile {
   id: string;
   playerName: string;
@@ -153,6 +184,10 @@ export interface PlayerStyleProfile {
   titleSubtitle: string;
   traits: Record<TraitKey, TraitMetric>;
   moveCounts: Record<MoveClass, number>;
+  /** Individual games contributed to a cumulative profile (enables removing single games) */
+  gameContributions?: ProfileGameContribution[];
+  /** Aggregate of pre-update multi-game data when migrating legacy cumulative profiles */
+  legacyAggregate?: ProfileLegacyAggregate;
 }
 
 export interface BotConfig {

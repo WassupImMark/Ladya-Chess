@@ -44,7 +44,11 @@ import {
 } from './services/gameAnalyzer';
 import { stockfishService } from './services/stockfishService';
 import { chooseAdaptiveBotMove } from './services/adaptiveBot';
-import { buildPlayerStyleProfile, mergeStyleProfiles } from './utils/styleEngine';
+import {
+  addContributionToProfile,
+  buildPlayerStyleProfile,
+  removeContributionFromProfile,
+} from './utils/styleEngine';
 import { classifyEvaluatedMove, computePositionComplexity } from './utils/classifications';
 import { buildExportPgn, triggerPgnDownload } from './utils/pgnExport';
 import { soundEngine } from './utils/sound';
@@ -869,19 +873,42 @@ export default function App() {
     }
   };
 
-  // Cumulative profile saving
-  const handleSaveProfileCumulative = (incoming: PlayerStyleProfile) => {
+  // Cumulative profile saving (tracks individual game contributions)
+  const handleSaveProfileCumulative = (incoming: PlayerStyleProfile, side: 'w' | 'b') => {
+    const meta = {
+      sourceGameId: activeSavedGameId ?? undefined,
+      gameTitle: gameMeta.title || `${gameMeta.whiteName} — ${gameMeta.blackName}`,
+      opponentName: side === 'w' ? gameMeta.blackName : gameMeta.whiteName,
+      color: side,
+    };
     setSavedProfiles((prev) => {
       const idx = prev.findIndex(
         (p) => p.playerName.toLowerCase() === incoming.playerName.toLowerCase()
       );
       let next: PlayerStyleProfile[];
       if (idx >= 0) {
-        const merged = mergeStyleProfiles(prev[idx], incoming);
+        const updated = addContributionToProfile(prev[idx], incoming, meta);
         next = [...prev];
-        next[idx] = merged;
+        next[idx] = updated;
       } else {
-        next = [{ ...incoming, id: `saved-${Date.now()}` }, ...prev];
+        const created = addContributionToProfile(null, incoming, meta, `saved-${Date.now()}`);
+        next = [created, ...prev];
+      }
+      saveProfiles(next);
+      return next;
+    });
+  };
+
+  const handleDeleteProfileContribution = (profileId: string, contributionId: string) => {
+    setSavedProfiles((prev) => {
+      const next: PlayerStyleProfile[] = [];
+      for (const p of prev) {
+        if (p.id !== profileId) {
+          next.push(p);
+          continue;
+        }
+        const rebuilt = removeContributionFromProfile(p, contributionId);
+        if (rebuilt) next.push(rebuilt);
       }
       saveProfiles(next);
       return next;
@@ -1649,6 +1676,7 @@ export default function App() {
                 savedProfiles={savedProfiles}
                 onSaveProfileCumulative={handleSaveProfileCumulative}
                 onDeleteSavedProfile={handleDeleteSavedProfile}
+                onDeleteContribution={handleDeleteProfileContribution}
                 onRenameProfile={handleRenameProfile}
                 onUseInBot={handleUseProfileInBot}
               />

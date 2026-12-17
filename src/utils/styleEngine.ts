@@ -4,6 +4,8 @@ import {
   MoveClass,
   PhaseAccuracies,
   PlayerStyleProfile,
+  ProfileGameContribution,
+  ProfileLegacyAggregate,
   TraitKey,
   TraitMetric,
 } from '../types/chess';
@@ -938,6 +940,42 @@ export function normalizeStyleProfile(profile: PlayerStyleProfile): PlayerStyleP
           fixedTraits.blunderComplexity?.value
         );
 
+  const existingContributions = Array.isArray(profile.gameContributions)
+    ? profile.gameContributions.map((c) => ({
+        ...c,
+        moveCounts: { ...emptyMoveCounts(), ...(c.moveCounts || {}) },
+        phaseAccuracies: c.phaseAccuracies || { opening: null, middlegame: null, endgame: null },
+      }))
+    : undefined;
+
+  const autoWrapLegacySingle =
+    !existingContributions &&
+    !profile.legacyAggregate &&
+    profile.id.startsWith('saved-') &&
+    profile.gamesCount === 1
+      ? [
+          {
+            contributionId: `legacy-${profile.id}`,
+            gameTitle: 'Сохранённая партия',
+            color: 'w' as const,
+            addedAt: profile.updatedAt || Date.now(),
+            pgnElo: profile.pgnElo,
+            rawAccuracy: profile.rawAccuracy,
+            calibratedAccuracy: profile.calibratedAccuracy,
+            opponentAccuracyAvg: profile.opponentAccuracyAvg,
+            estimatedElo: Math.max(400, Math.min(2850, estimatedElo)),
+            literalElo,
+            phaseAccuracies: profile.phaseAccuracies || {
+              opening: null,
+              middlegame: null,
+              endgame: null,
+            },
+            traits: fixedTraits,
+            moveCounts: normalizedCounts,
+          },
+        ]
+      : existingContributions;
+
   return {
     ...profile,
     estimatedElo: Math.max(400, Math.min(2850, estimatedElo)),
@@ -946,92 +984,190 @@ export function normalizeStyleProfile(profile: PlayerStyleProfile): PlayerStyleP
     phaseAccuracies: profile.phaseAccuracies || { opening: null, middlegame: null, endgame: null },
     traits: fixedTraits,
     moveCounts: normalizedCounts,
+    gameContributions: autoWrapLegacySingle,
   };
 }
 
-/**
- * Cumulative weighted profile merge across multiple analyzed games of the same player.
- */
-export function mergeStyleProfiles(
-  existingRaw: PlayerStyleProfile,
-  incomingRaw: PlayerStyleProfile
+export interface ProfileContributionMeta {
+  sourceGameId?: string;
+  gameTitle: string;
+  opponentName?: string;
+  color: 'w' | 'b';
+}
+
+export function buildContributionFromProfile(
+  profileRaw: PlayerStyleProfile,
+  meta?: ProfileContributionMeta
+): ProfileGameContribution {
+  const profile = normalizeStyleProfile(profileRaw);
+  return {
+    contributionId: `contrib-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    sourceGameId: meta?.sourceGameId,
+    gameTitle: meta?.gameTitle?.trim() || `${profile.playerName} (партия)`,
+    opponentName: meta?.opponentName,
+    color: meta?.color ?? 'w',
+    addedAt: Date.now(),
+    pgnElo: profile.pgnElo,
+    rawAccuracy: profile.rawAccuracy,
+    calibratedAccuracy: profile.calibratedAccuracy,
+    opponentAccuracyAvg: profile.opponentAccuracyAvg,
+    estimatedElo: profile.estimatedElo,
+    literalElo: profile.literalElo ?? profile.estimatedElo,
+    phaseAccuracies: profile.phaseAccuracies,
+    traits: profile.traits,
+    moveCounts: profile.moveCounts,
+  };
+}
+
+export function rebuildProfileFromContributions(
+  base: { id: string; playerName: string; pgnElo?: number },
+  contributions: ProfileGameContribution[],
+  legacyAggregate?: ProfileLegacyAggregate
 ): PlayerStyleProfile {
-  const existing = normalizeStyleProfile(existingRaw);
-  const incoming = normalizeStyleProfile(incomingRaw);
-  const totalGames = existing.gamesCount + incoming.gamesCount;
-  const w1 = existing.gamesCount;
-  const w2 = incoming.gamesCount;
+  type AggregateBucket = {
+    weight: number;
+    pgnElo?: number;
+    rawAccuracy: number;
+    calibratedAccuracy: number;
+    opponentAccuracyAvg: number;
+    estimatedElo: number;
+    literalElo: number;
+    phaseAccuracies: PhaseAccuracies;
+    traits: Record<TraitKey, TraitMetric>;
+    moveCounts: Record<MoveClass, number>;
+  };
+
+  const buckets: AggregateBucket[] = [];
+  if (legacyAggregate && legacyAggregate.gamesCount > 0) {
+    buckets.push({
+      weight: legacyAggregate.gamesCount,
+      pgnElo: legacyAggregate.pgnElo,
+      rawAccuracy: legacyAggregate.rawAccuracy,
+      calibratedAccuracy: legacyAggregate.calibratedAccuracy,
+      opponentAccuracyAvg: legacyAggregate.opponentAccuracyAvg,
+      estimatedElo: legacyAggregate.estimatedElo,
+      literalElo: legacyAggregate.literalElo ?? legacyAggregate.estimatedElo,
+      phaseAccuracies: legacyAggregate.phaseAccuracies,
+      traits: legacyAggregate.traits,
+      moveCounts: legacyAggregate.moveCounts,
+    });
+  }
+  for (const c of contributions) {
+    buckets.push({
+      weight: 1,
+      pgnElo: c.pgnElo,
+      rawAccuracy: c.rawAccuracy,
+      calibratedAccuracy: c.calibratedAccuracy,
+      opponentAccuracyAvg: c.opponentAccuracyAvg,
+      estimatedElo: c.estimatedElo,
+      literalElo: c.literalElo ?? c.estimatedElo,
+      phaseAccuracies: c.phaseAccuracies,
+      traits: c.traits,
+      moveCounts: c.moveCounts,
+    });
+  }
+
+  const totalGames = Math.max(
+    1,
+    buckets.reduce((sum, b) => sum + b.weight, 0)
+  );
 
   const mergedTraits = {} as Record<TraitKey, TraitMetric>;
   for (const key of ALL_TRAIT_KEYS) {
-    const t1 = existing.traits[key];
-    const t2 = incoming.traits[key];
-    const totalSamples = t1.samples + t2.samples;
+    const def = TRAIT_DEFINITIONS[key];
+    let totalSamples = 0;
+    let validSamples = 0;
+    let weightedValueSum = 0;
+
+    for (const b of buckets) {
+      const t = b.traits?.[key];
+      if (!t) continue;
+      totalSamples += t.samples;
+      if (t.value !== null) {
+        weightedValueSum += t.value * t.samples;
+        validSamples += t.samples;
+      }
+    }
 
     let mergedVal: number | null = null;
-    if (t1.value !== null && t2.value !== null) {
-      mergedVal = Math.round((t1.value * t1.samples + t2.value * t2.samples) / Math.max(1, totalSamples));
-    } else if (t1.value !== null) {
-      mergedVal = t1.value;
-    } else if (t2.value !== null) {
-      mergedVal = t2.value;
-    } else if (totalSamples >= t1.minSamples) {
-      mergedVal = 50;
+    if (totalSamples >= def.minSamples) {
+      if (validSamples > 0) {
+        mergedVal = Math.round(weightedValueSum / validSamples);
+      } else {
+        mergedVal = 50;
+      }
     }
 
     mergedTraits[key] = {
-      ...t1,
-      value: totalSamples >= t1.minSamples ? mergedVal : null,
+      key,
+      label: def.label,
+      description: def.description,
+      value: mergedVal !== null ? Math.max(0, Math.min(100, mergedVal)) : null,
       samples: totalSamples,
+      minSamples: def.minSamples,
+      botEffectHint: def.botEffectHint,
     };
   }
 
   const mergedCounts = emptyMoveCounts();
   for (const cls of ORDERED_MOVE_CLASSES) {
-    mergedCounts[cls] = (existing.moveCounts[cls] || 0) + (incoming.moveCounts[cls] || 0);
+    let totalCls = 0;
+    for (const b of buckets) {
+      totalCls += b.moveCounts?.[cls] || 0;
+    }
+    mergedCounts[cls] = totalCls;
   }
 
-  const rawAccuracy = Number(
-    ((existing.rawAccuracy * w1 + incoming.rawAccuracy * w2) / totalGames).toFixed(1)
-  );
-  const calibratedAccuracy = Number(
-    ((existing.calibratedAccuracy * w1 + incoming.calibratedAccuracy * w2) / totalGames).toFixed(1)
-  );
-  const opponentAccuracyAvg = Number(
-    ((existing.opponentAccuracyAvg * w1 + incoming.opponentAccuracyAvg * w2) / totalGames).toFixed(1)
-  );
-  const estimatedElo =
-    Math.round(((existing.estimatedElo * w1 + incoming.estimatedElo * w2) / totalGames) / 10) * 10;
-  const exLit = existing.literalElo ?? existing.estimatedElo;
-  const inLit = incoming.literalElo ?? incoming.estimatedElo;
-  const literalElo = Math.round(((exLit * w1 + inLit * w2) / totalGames) / 10) * 10;
+  const weightedAvg = (getter: (b: AggregateBucket) => number) =>
+    buckets.reduce((sum, b) => sum + getter(b) * b.weight, 0) / totalGames;
 
-  const pgnElo = incoming.pgnElo ?? existing.pgnElo;
+  const rawAccuracy = Number(weightedAvg((b) => b.rawAccuracy).toFixed(1));
+  const calibratedAccuracy = Number(weightedAvg((b) => b.calibratedAccuracy).toFixed(1));
+  const opponentAccuracyAvg = Number(weightedAvg((b) => b.opponentAccuracyAvg).toFixed(1));
+  const estimatedElo = Math.round(weightedAvg((b) => b.estimatedElo) / 10) * 10;
+  const literalElo = Math.round(weightedAvg((b) => b.literalElo) / 10) * 10;
 
-  const mergePhase = (a: number | null, b: number | null): number | null => {
-    if (a !== null && b !== null) return Math.round((a * w1 + b * w2) / totalGames);
-    return a ?? b ?? null;
+  const mergePhaseKey = (phase: keyof PhaseAccuracies): number | null => {
+    let sum = 0;
+    let wSum = 0;
+    for (const b of buckets) {
+      const v = b.phaseAccuracies?.[phase];
+      if (v !== null && v !== undefined) {
+        sum += v * b.weight;
+        wSum += b.weight;
+      }
+    }
+    return wSum > 0 ? Math.round(sum / wSum) : null;
   };
+
   const phaseAccuracies: PhaseAccuracies = {
-    opening: mergePhase(existing.phaseAccuracies.opening, incoming.phaseAccuracies.opening),
-    middlegame: mergePhase(existing.phaseAccuracies.middlegame, incoming.phaseAccuracies.middlegame),
-    endgame: mergePhase(existing.phaseAccuracies.endgame, incoming.phaseAccuracies.endgame),
+    opening: mergePhaseKey('opening'),
+    middlegame: mergePhaseKey('middlegame'),
+    endgame: mergePhaseKey('endgame'),
   };
+
+  let latestPgnElo = base.pgnElo;
+  for (let i = buckets.length - 1; i >= 0; i--) {
+    if (buckets[i].pgnElo && Number.isFinite(buckets[i].pgnElo)) {
+      latestPgnElo = buckets[i].pgnElo;
+      break;
+    }
+  }
 
   const { title, subtitle } = assignStyleTitle(mergedTraits, calibratedAccuracy, estimatedElo);
   const styleAccuracyOffset = computeStyleAccuracyOffset(mergedTraits);
   const humanityScore = computeHumanityScore(
-    pgnElo ?? estimatedElo,
+    latestPgnElo ?? estimatedElo,
     mergedTraits.calculationConsistency?.value,
     mergedTraits.blunderComplexity?.value
   );
 
   return {
-    id: existing.id,
-    playerName: existing.playerName,
+    id: base.id,
+    playerName: base.playerName,
     gamesCount: totalGames,
     updatedAt: Date.now(),
-    pgnElo,
+    pgnElo: latestPgnElo,
     rawAccuracy,
     calibratedAccuracy,
     opponentAccuracyAvg,
@@ -1044,5 +1180,124 @@ export function mergeStyleProfiles(
     titleSubtitle: subtitle,
     traits: mergedTraits,
     moveCounts: mergedCounts,
+    gameContributions: contributions,
+    legacyAggregate: legacyAggregate && legacyAggregate.gamesCount > 0 ? legacyAggregate : undefined,
   };
+}
+
+/**
+ * Adds or updates a single game's contribution inside a cumulative profile.
+ */
+export function addContributionToProfile(
+  existingRaw: PlayerStyleProfile | null,
+  incomingRaw: PlayerStyleProfile,
+  meta: ProfileContributionMeta,
+  newId?: string
+): PlayerStyleProfile {
+  const incoming = normalizeStyleProfile(incomingRaw);
+  const newContrib = buildContributionFromProfile(incoming, meta);
+
+  if (!existingRaw) {
+    return rebuildProfileFromContributions(
+      {
+        id: newId || `saved-${Date.now()}`,
+        playerName: incoming.playerName,
+        pgnElo: incoming.pgnElo,
+      },
+      [newContrib]
+    );
+  }
+
+  const existing = normalizeStyleProfile(existingRaw);
+  let contributions = existing.gameContributions ? [...existing.gameContributions] : [];
+  let legacyAggregate = existing.legacyAggregate;
+
+  if (!existing.gameContributions && !legacyAggregate && existing.gamesCount > 0) {
+    if (existing.gamesCount === 1) {
+      contributions = [buildContributionFromProfile(existing, {
+        gameTitle: 'Ранее добавленная партия',
+        color: 'w',
+      })];
+    } else {
+      legacyAggregate = {
+        gamesCount: existing.gamesCount,
+        pgnElo: existing.pgnElo,
+        rawAccuracy: existing.rawAccuracy,
+        calibratedAccuracy: existing.calibratedAccuracy,
+        opponentAccuracyAvg: existing.opponentAccuracyAvg,
+        estimatedElo: existing.estimatedElo,
+        literalElo: existing.literalElo ?? existing.estimatedElo,
+        phaseAccuracies: existing.phaseAccuracies,
+        traits: existing.traits,
+        moveCounts: existing.moveCounts,
+      };
+    }
+  }
+
+  // If the exact same saved game & side is re-added after re-analysis, update in place instead of duplicating
+  if (meta.sourceGameId) {
+    const dupIdx = contributions.findIndex(
+      (c) => c.sourceGameId === meta.sourceGameId && c.color === meta.color
+    );
+    if (dupIdx >= 0) {
+      contributions[dupIdx] = {
+        ...newContrib,
+        contributionId: contributions[dupIdx].contributionId,
+      };
+      return rebuildProfileFromContributions(
+        { id: existing.id, playerName: existing.playerName, pgnElo: incoming.pgnElo ?? existing.pgnElo },
+        contributions,
+        legacyAggregate
+      );
+    }
+  }
+
+  contributions.push(newContrib);
+  return rebuildProfileFromContributions(
+    { id: existing.id, playerName: existing.playerName, pgnElo: incoming.pgnElo ?? existing.pgnElo },
+    contributions,
+    legacyAggregate
+  );
+}
+
+/**
+ * Removes a single contributed game from a cumulative profile and recalculates all stats.
+ * Returns null when zero games remain in the profile.
+ */
+export function removeContributionFromProfile(
+  profileRaw: PlayerStyleProfile,
+  contributionId: string
+): PlayerStyleProfile | null {
+  const profile = normalizeStyleProfile(profileRaw);
+  const remaining = (profile.gameContributions || []).filter(
+    (c) => c.contributionId !== contributionId
+  );
+
+  if (remaining.length === 0 && (!profile.legacyAggregate || profile.legacyAggregate.gamesCount === 0)) {
+    return null;
+  }
+
+  return rebuildProfileFromContributions(
+    { id: profile.id, playerName: profile.playerName, pgnElo: profile.legacyAggregate?.pgnElo },
+    remaining,
+    profile.legacyAggregate
+  );
+}
+
+/**
+ * Cumulative weighted profile merge across multiple analyzed games of the same player.
+ */
+export function mergeStyleProfiles(
+  existingRaw: PlayerStyleProfile,
+  incomingRaw: PlayerStyleProfile,
+  meta?: ProfileContributionMeta
+): PlayerStyleProfile {
+  return addContributionToProfile(
+    existingRaw,
+    incomingRaw,
+    meta ?? {
+      gameTitle: `${incomingRaw.playerName} (партия)`,
+      color: 'w',
+    }
+  );
 }
