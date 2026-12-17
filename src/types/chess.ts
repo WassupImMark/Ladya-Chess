@@ -327,3 +327,31 @@ export interface AppSettings {
 }
 
 export type ActiveTab = 'analysis' | 'history' | 'profile' | 'bots' | 'database';
+
+export interface QueueItemProgress {
+  phase: 'pass1' | 'pass2' | 'done';
+  completed: number;
+  total: number;
+  currentDepth: number;
+}
+
+export interface AnalysisQueueItem {
+  id: string;
+  title: string;
+  whiteName: string;
+  blackName: string;
+  whiteElo?: number;
+  blackElo?: number;
+  opening?: string;
+  result?: string;
+  pgn: string;
+  targetDepth: number;
+  status: 'pending' | 'analyzing' | 'paused' | 'done' | 'error';
+  progress?: QueueItemProgress;
+  addToProfilePlayerName?: string;
+  addToProfileColor?: 'w' | 'b';
+  resultGameId?: string;
+  errorText?: string;
+  createdAt: number;
+  completedAt?: number;
+}

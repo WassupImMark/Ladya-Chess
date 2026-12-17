@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import {
   ActiveTab,
+  AnalysisQueueItem,
   AppSettings,
   BotConfig,
   DatabaseQueryConfig,
@@ -47,11 +48,13 @@ import { chooseAdaptiveBotMove } from './services/adaptiveBot';
 import {
   addContributionToProfile,
   buildPlayerStyleProfile,
+  rebuildProfileFromContributions,
   removeContributionFromProfile,
 } from './utils/styleEngine';
 import { classifyEvaluatedMove, computePositionComplexity } from './utils/classifications';
 import { buildExportPgn, triggerPgnDownload } from './utils/pgnExport';
 import { soundEngine } from './utils/sound';
+import { analysisQueueService } from './services/analysisQueue';
 import { ChessBoard, BoardArrow } from './components/ChessBoard';
 import { EvalBar } from './components/EvalBar';
 import { AnalysisPanel, DisplayMoveNode } from './components/AnalysisPanel';
@@ -61,6 +64,8 @@ import { DatabasePanel } from './components/DatabasePanel';
 import { LoadGameModal } from './components/LoadGameModal';
 import { SettingsModal } from './components/SettingsModal';
 import { HistoryPanel } from './components/HistoryPanel';
+import { AnalysisQueueWidget } from './components/AnalysisQueueWidget';
+import { QueueModal } from './components/QueueModal';
 
 const DEFAULT_CUSTOM_TRAITS: Record<TraitKey, number> = {
   exchangeAppetite: 50,
@@ -109,6 +114,11 @@ export default function App() {
   const [loadModalOpen, setLoadModalOpen] = useState(false);
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
   const [copiedFen, setCopiedFen] = useState(false);
+
+  // Background Analysis Queue state
+  const [queueItems, setQueueItems] = useState<AnalysisQueueItem[]>([]);
+  const [queueIsPaused, setQueueIsPaused] = useState(false);
+  const [queueModalOpen, setQueueModalOpen] = useState(false);
 
   // Game state
   const [initialFen, setInitialFen] = useState<string>(() => new Chess().fen());
@@ -229,6 +239,31 @@ export default function App() {
   useEffect(() => {
     saveDbConfig(dbConfig);
   }, [dbConfig]);
+
+  // Subscribe to background queue events & auto-reload history when game finishes
+  useEffect(() => {
+    const unsubQueue = analysisQueueService.subscribe((items, isPaused) => {
+      setQueueItems(items);
+      setQueueIsPaused(isPaused);
+    });
+    const unsubFinished = analysisQueueService.onGameFinished((record, item) => {
+      setSavedGames(loadSavedGames());
+      setSavedProfiles(loadSavedProfiles());
+      const hasBrilliant = record.evaluatedMoves.some(
+        (m) =>
+          m.classification === 'true_brilliant' ||
+          m.classification === 'brilliant' ||
+          m.classification === 'etude_brilliant'
+      );
+      if (hasBrilliant) {
+        soundEngine.play('brilliant');
+      }
+    });
+    return () => {
+      unsubQueue();
+      unsubFinished();
+    };
+  }, []);
 
   const isInVariation = variationAnchorPly !== null && variationMoves.length > 0 && variationStep > 0;
 
@@ -1097,6 +1132,169 @@ export default function App() {
     saveGames([]);
   };
 
+  const handleEnqueueBatch = (
+    games: Array<{
+      title: string;
+      whiteName: string;
+      blackName: string;
+      whiteElo?: number;
+      blackElo?: number;
+      opening?: string;
+      result?: string;
+      pgn: string;
+      targetDepth?: number;
+      addToProfilePlayerName?: string;
+      addToProfileColor?: 'w' | 'b';
+    }>,
+    targetDepth: number
+  ) => {
+    analysisQueueService.enqueueGames(games, targetDepth);
+  };
+
+  const handleBulkAddToProfile = (
+    gameIds: string[],
+    targetPlayerName: string,
+    forcedSide?: 'w' | 'b'
+  ) => {
+    const cleanName = targetPlayerName.trim();
+    if (!cleanName) return;
+
+    let profiles = loadSavedProfiles();
+    let targetProf = profiles.find(
+      (p) => p.playerName.toLowerCase() === cleanName.toLowerCase()
+    );
+
+    for (const gId of gameIds) {
+      const game = savedGames.find((g) => g.id === gId);
+      if (!game) continue;
+
+      let side: 'w' | 'b' = 'w';
+      if (forcedSide) {
+        side = forcedSide;
+      } else if (game.blackName.toLowerCase().includes(cleanName.toLowerCase())) {
+        side = 'b';
+      } else {
+        side = 'w';
+      }
+
+      const sideProfile =
+        side === 'w'
+          ? game.whiteProfile ??
+            buildPlayerStyleProfile(
+              game.whiteName,
+              game.evaluatedMoves,
+              'w',
+              undefined,
+              game.whiteElo,
+              game.blackElo
+            )
+          : game.blackProfile ??
+            buildPlayerStyleProfile(
+              game.blackName,
+              game.evaluatedMoves,
+              'b',
+              undefined,
+              game.blackElo,
+              game.whiteElo
+            );
+
+      const meta = {
+        sourceGameId: game.id,
+        gameTitle: game.title,
+        opponentName: side === 'w' ? game.blackName : game.whiteName,
+        color: side,
+        pgnElo: side === 'w' ? game.whiteElo : game.blackElo,
+      };
+
+      targetProf = addContributionToProfile(
+        targetProf || null,
+        sideProfile,
+        meta,
+        targetProf ? undefined : `prof-${Date.now()}`
+      );
+    }
+
+    if (targetProf) {
+      const exists = profiles.some((p) => p.id === targetProf!.id);
+      let next: PlayerStyleProfile[];
+      if (exists) {
+        next = profiles.map((p) => (p.id === targetProf!.id ? targetProf! : p));
+      } else {
+        next = [...profiles, targetProf];
+      }
+      saveProfiles(next);
+      setSavedProfiles(next);
+    }
+  };
+
+  const handleBulkRemoveFromProfiles = (gameIds: string[]) => {
+    const idSet = new Set(gameIds);
+    const profiles = loadSavedProfiles();
+    const nextProfiles: PlayerStyleProfile[] = [];
+
+    for (const p of profiles) {
+      if (!p.gameContributions || p.gameContributions.length === 0) {
+        nextProfiles.push(p);
+        continue;
+      }
+      const remaining = p.gameContributions.filter(
+        (c) => !c.sourceGameId || !idSet.has(c.sourceGameId)
+      );
+      if (remaining.length === 0 && (!p.legacyAggregate || p.legacyAggregate.gamesCount === 0)) {
+        continue;
+      }
+      if (remaining.length === p.gameContributions.length) {
+        nextProfiles.push(p);
+      } else {
+        const updated = rebuildProfileFromContributions(
+          { id: p.id, playerName: p.playerName, pgnElo: p.pgnElo },
+          remaining,
+          p.legacyAggregate
+        );
+        nextProfiles.push(updated);
+      }
+    }
+
+    saveProfiles(nextProfiles);
+    setSavedProfiles(nextProfiles);
+  };
+
+  const handleBulkDeleteGames = (gameIds: string[]) => {
+    const idSet = new Set(gameIds);
+    const nextGames = savedGames.filter((g) => !idSet.has(g.id));
+    saveGames(nextGames);
+    setSavedGames(nextGames);
+    handleBulkRemoveFromProfiles(gameIds);
+  };
+
+  const handleToggleGameInProfile = (
+    game: SavedGameRecord,
+    targetPlayerName: string,
+    side: 'w' | 'b'
+  ) => {
+    const cleanName = targetPlayerName.trim().toLowerCase();
+    const profiles = loadSavedProfiles();
+    const targetProf = profiles.find((p) => p.playerName.toLowerCase() === cleanName);
+
+    const existingContrib = targetProf?.gameContributions?.find(
+      (c) => c.sourceGameId === game.id && c.color === side
+    );
+
+    if (existingContrib && targetProf) {
+      const updated = removeContributionFromProfile(targetProf, existingContrib.contributionId);
+      let next: PlayerStyleProfile[];
+      if (updated) {
+        next = profiles.map((p) => (p.id === targetProf.id ? updated : p));
+      } else {
+        next = profiles.filter((p) => p.id !== targetProf.id);
+      }
+      saveProfiles(next);
+      setSavedProfiles(next);
+    } else {
+      handleBulkAddToProfile([game.id], targetPlayerName, side);
+    }
+  };
+
   const handleUseProfileInBot = (profile: PlayerStyleProfile, side: 'w' | 'b') => {
     const resolvedId =
       profile.id === currentWhiteProfile?.id
@@ -1338,6 +1536,13 @@ export default function App() {
           ))}
         </div>
       </header>
+
+      {/* Background Analysis Queue Bar */}
+      <AnalysisQueueWidget
+        items={queueItems}
+        isPaused={queueIsPaused}
+        onOpenQueueModal={() => setQueueModalOpen(true)}
+      />
 
       {/* Workspace Sub-Toolbar */}
       <div className="border-b border-[var(--border-hairline)] bg-[var(--bg-canvas)]">
@@ -1661,11 +1866,16 @@ export default function App() {
             {activeTab === 'history' && (
               <HistoryPanel
                 savedGames={savedGames}
+                savedProfiles={savedProfiles}
                 onOpenGame={handleOpenSavedGame}
                 onDeleteGame={handleDeleteSavedGame}
                 onUpdateGameMeta={handleUpdateSavedGameMeta}
                 onClearHistory={handleClearHistory}
                 onGoToAnalysis={() => setActiveTab('analysis')}
+                onBulkAddToProfile={handleBulkAddToProfile}
+                onBulkRemoveFromProfiles={handleBulkRemoveFromProfiles}
+                onBulkDeleteGames={handleBulkDeleteGames}
+                onToggleGameInProfile={handleToggleGameInProfile}
               />
             )}
 
@@ -1745,6 +1955,20 @@ export default function App() {
         onLoadFen={(fen, customNames) => {
           handleLoadFen(fen, customNames);
           setActiveTab('analysis');
+        }}
+        onEnqueueBatch={handleEnqueueBatch}
+      />
+
+      <QueueModal
+        open={queueModalOpen}
+        onClose={() => setQueueModalOpen(false)}
+        items={queueItems}
+        isPaused={queueIsPaused}
+        onOpenGameFromHistory={(id) => {
+          const found = savedGames.find((g) => g.id === id);
+          if (found) {
+            handleOpenSavedGame(found);
+          }
         }}
       />
 

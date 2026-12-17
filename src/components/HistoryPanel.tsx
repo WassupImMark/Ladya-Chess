@@ -1,11 +1,26 @@
 import React, { useMemo, useState } from 'react';
-import { FolderOpen, History, Search, Trash2, Pencil, Check, X, ArrowLeftRight } from 'lucide-react';
-import { EvaluatedMove, MoveClass, SavedGameRecord } from '../types/chess';
+import {
+  FolderOpen,
+  History,
+  Search,
+  Trash2,
+  Pencil,
+  Check,
+  X,
+  ArrowLeftRight,
+  CheckSquare,
+  Square,
+  Star,
+  UserCheck,
+  ChevronDown,
+} from 'lucide-react';
+import { EvaluatedMove, MoveClass, PlayerStyleProfile, SavedGameRecord } from '../types/chess';
 import { MOVE_CLASS_META } from '../utils/classifications';
 import { buildPlayerStyleProfile } from '../utils/styleEngine';
 
 interface HistoryPanelProps {
   savedGames: SavedGameRecord[];
+  savedProfiles: PlayerStyleProfile[];
   onOpenGame: (record: SavedGameRecord) => void;
   onDeleteGame: (id: string) => void;
   onUpdateGameMeta: (
@@ -20,9 +35,13 @@ interface HistoryPanelProps {
   ) => void;
   onClearHistory: () => void;
   onGoToAnalysis: () => void;
+  onBulkAddToProfile: (gameIds: string[], targetPlayerName: string, side?: 'w' | 'b') => void;
+  onBulkRemoveFromProfiles: (gameIds: string[]) => void;
+  onBulkDeleteGames: (gameIds: string[]) => void;
+  onToggleGameInProfile: (game: SavedGameRecord, targetPlayerName: string, side: 'w' | 'b') => void;
 }
 
-type HistoryFilter = 'all' | 'highlights' | 'mistakes';
+type HistoryFilter = 'all' | 'highlights' | 'mistakes' | 'in_profile';
 
 const SUMMARY_CLASSES: MoveClass[] = [
   'true_brilliant',
@@ -83,11 +102,16 @@ function formatHistoryDate(ts: number): string {
 
 export const HistoryPanel: React.FC<HistoryPanelProps> = ({
   savedGames,
+  savedProfiles,
   onOpenGame,
   onDeleteGame,
   onUpdateGameMeta,
   onClearHistory,
   onGoToAnalysis,
+  onBulkAddToProfile,
+  onBulkRemoveFromProfiles,
+  onBulkDeleteGames,
+  onToggleGameInProfile,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [filter, setFilter] = useState<HistoryFilter>('all');
@@ -98,6 +122,42 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
   const [draftBlack, setDraftBlack] = useState('');
   const [draftWhiteElo, setDraftWhiteElo] = useState('');
   const [draftBlackElo, setDraftBlackElo] = useState('');
+
+  // Bulk selection state
+  const [selectedGameIds, setSelectedGameIds] = useState<Set<string>>(new Set());
+  const [bulkModalOpen, setBulkModalOpen] = useState(false);
+  const [bulkPlayerName, setBulkPlayerName] = useState('');
+  const [bulkSide, setBulkSide] = useState<'auto' | 'w' | 'b'>('auto');
+
+  // Map each savedGame to profile names that include it
+  const profileLinksMap = useMemo(() => {
+    const map = new Map<
+      string,
+      { whiteProfileNames: string[]; blackProfileNames: string[] }
+    >();
+    for (const g of savedGames) {
+      map.set(g.id, { whiteProfileNames: [], blackProfileNames: [] });
+    }
+    for (const p of savedProfiles) {
+      if (p.gameContributions) {
+        for (const c of p.gameContributions) {
+          if (c.sourceGameId && map.has(c.sourceGameId)) {
+            const entry = map.get(c.sourceGameId)!;
+            if (c.color === 'w') {
+              if (!entry.whiteProfileNames.includes(p.playerName)) {
+                entry.whiteProfileNames.push(p.playerName);
+              }
+            } else {
+              if (!entry.blackProfileNames.includes(p.playerName)) {
+                entry.blackProfileNames.push(p.playerName);
+              }
+            }
+          }
+        }
+      }
+    }
+    return map;
+  }, [savedGames, savedProfiles]);
 
   const startEdit = (record: SavedGameRecord) => {
     setEditingId(record.id);
@@ -168,6 +228,10 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
           blackCounts.missed_opportunity >
         0;
 
+      const links = profileLinksMap.get(g.id) || { whiteProfileNames: [], blackProfileNames: [] };
+      const isInAnyProfile =
+        links.whiteProfileNames.length > 0 || links.blackProfileNames.length > 0;
+
       return {
         record: g,
         whiteProfile,
@@ -176,15 +240,18 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
         blackCounts,
         hasHighlights,
         hasMistakes,
+        isInAnyProfile,
+        links,
       };
     });
-  }, [savedGames]);
+  }, [savedGames, profileLinksMap]);
 
   const filteredGames = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return enrichedGames.filter((item) => {
       if (filter === 'highlights' && !item.hasHighlights) return false;
       if (filter === 'mistakes' && !item.hasMistakes) return false;
+      if (filter === 'in_profile' && !item.isInAnyProfile) return false;
       if (!q) return true;
       const g = item.record;
       return (
@@ -196,6 +263,53 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
     });
   }, [enrichedGames, filter, searchQuery]);
 
+  // Suggested profile names from saved profiles and recent game players
+  const suggestedPlayers = useMemo(() => {
+    const set = new Set<string>();
+    for (const p of savedProfiles) {
+      if (p.playerName) set.add(p.playerName);
+    }
+    for (const g of savedGames) {
+      if (g.whiteName && g.whiteName !== 'Белые') set.add(g.whiteName);
+      if (g.blackName && g.blackName !== 'Чёрные') set.add(g.blackName);
+    }
+    return Array.from(set).slice(0, 10);
+  }, [savedProfiles, savedGames]);
+
+  const handleSelectAll = () => {
+    if (selectedGameIds.size === filteredGames.length) {
+      setSelectedGameIds(new Set());
+    } else {
+      setSelectedGameIds(new Set(filteredGames.map((g) => g.record.id)));
+    }
+  };
+
+  const handleExecuteBulkAddToProfile = () => {
+    if (selectedGameIds.size === 0) return;
+    const player = bulkPlayerName.trim();
+    if (!player) return;
+    const forcedColor = bulkSide === 'auto' ? undefined : bulkSide;
+    onBulkAddToProfile(Array.from(selectedGameIds), player, forcedColor);
+    setBulkModalOpen(false);
+    setSelectedGameIds(new Set());
+  };
+
+  const handleExecuteBulkRemove = () => {
+    if (selectedGameIds.size === 0) return;
+    if (window.confirm(`Удалить ${selectedGameIds.size} выбранных партий из всех профилей ботов?`)) {
+      onBulkRemoveFromProfiles(Array.from(selectedGameIds));
+      setSelectedGameIds(new Set());
+    }
+  };
+
+  const handleExecuteBulkDeleteGames = () => {
+    if (selectedGameIds.size === 0) return;
+    if (window.confirm(`Безвозвратно удалить ${selectedGameIds.size} выбранных партий из истории?`)) {
+      onBulkDeleteGames(Array.from(selectedGameIds));
+      setSelectedGameIds(new Set());
+    }
+  };
+
   return (
     <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] flex flex-col overflow-hidden">
       {/* Header */}
@@ -206,7 +320,7 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
             <span>История разобранных партий</span>
           </div>
           <div className="text-xs text-[var(--text-muted)] font-mono-num">
-            Сохранено партий: {savedGames.length} · мгновенное открытие без повторного пересчёта
+            Сохранено: {savedGames.length} · мгновенный просмотр и управление стилями ботов
           </div>
         </div>
 
@@ -252,51 +366,235 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Поиск по игроку, дебюту или названию..."
-              className="w-full pl-8 pr-3 py-1.5 rounded border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent-primary)]"
+              placeholder="Поиск по игрокам, дебюту или названию..."
+              className="w-full pl-8 pr-3 py-1.5 rounded border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-xs text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent-primary)] placeholder:text-[var(--text-muted)]"
             />
           </div>
 
-          <div className="flex items-center gap-1 p-0.5 rounded-md bg-[var(--bg-canvas)] border border-[var(--border-hairline)]">
-            {(
-              [
-                { id: 'all' as HistoryFilter, label: 'Все' },
-                { id: 'highlights' as HistoryFilter, label: 'С яркими ходами' },
-                { id: 'mistakes' as HistoryFilter, label: 'С ошибками' },
-              ] as const
-            ).map((f) => (
+          <div className="flex flex-wrap items-center gap-1">
+            <button
+              onClick={() => setFilter('all')}
+              className={`px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap ${
+                filter === 'all'
+                  ? 'bg-[var(--accent-soft)] text-[var(--text-primary)] font-semibold'
+                  : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              Все ({savedGames.length})
+            </button>
+            <button
+              onClick={() => setFilter('in_profile')}
+              className={`px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap ${
+                filter === 'in_profile'
+                  ? 'bg-[var(--accent-soft)] text-[var(--text-primary)] font-semibold'
+                  : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              В профиле бота
+            </button>
+            <button
+              onClick={() => setFilter('highlights')}
+              className={`px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap ${
+                filter === 'highlights'
+                  ? 'bg-[var(--accent-soft)] text-[var(--text-primary)] font-semibold'
+                  : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              Бриллианты и тактика
+            </button>
+            <button
+              onClick={() => setFilter('mistakes')}
+              className={`px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap ${
+                filter === 'mistakes'
+                  ? 'bg-[var(--accent-soft)] text-[var(--text-primary)] font-semibold'
+                  : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              С ошибками
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Bulk Selection Bar */}
+      {filteredGames.length > 0 && (
+        <div className="px-4 py-2 border-b border-[var(--border-hairline)] bg-[var(--bg-canvas)] flex flex-wrap items-center justify-between gap-2.5 text-xs">
+          <div className="flex items-center gap-2">
+            <button
+              onClick={handleSelectAll}
+              className="inline-flex items-center gap-1.5 font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors"
+            >
+              {selectedGameIds.size > 0 && selectedGameIds.size === filteredGames.length ? (
+                <CheckSquare className="w-4 h-4 text-[var(--accent-primary)]" />
+              ) : (
+                <Square className="w-4 h-4" />
+              )}
+              <span>
+                {selectedGameIds.size > 0
+                  ? `Выбрано: ${selectedGameIds.size} из ${filteredGames.length}`
+                  : 'Выбрать все партии'}
+              </span>
+            </button>
+
+            {selectedGameIds.size > 0 && (
               <button
-                key={f.id}
-                onClick={() => setFilter(f.id)}
-                className={`px-2.5 py-1 rounded text-xs font-medium transition-colors whitespace-nowrap ${
-                  filter === f.id
-                    ? 'bg-[var(--accent-soft)] text-[var(--text-primary)] font-semibold'
-                    : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
-                }`}
+                onClick={() => setSelectedGameIds(new Set())}
+                className="text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)] ml-1"
               >
-                {f.label}
+                Снять выбор
               </button>
-            ))}
+            )}
+          </div>
+
+          {selectedGameIds.size > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                onClick={() => {
+                  if (!bulkPlayerName && suggestedPlayers.length > 0) {
+                    setBulkPlayerName(suggestedPlayers[0]);
+                  }
+                  setBulkModalOpen(true);
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-1 rounded bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] text-white text-xs font-semibold whitespace-nowrap shadow-xs"
+              >
+                <UserCheck className="w-3.5 h-3.5" />
+                В профиль бота ({selectedGameIds.size})
+              </button>
+
+              <button
+                onClick={handleExecuteBulkRemove}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-[var(--border-hairline)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] text-xs text-[var(--text-secondary)] whitespace-nowrap"
+                title="Убрать выбранные партии из всех накопительных профилей"
+              >
+                <X className="w-3.5 h-3.5 text-amber-400" />
+                Убрать из профилей
+              </button>
+
+              <button
+                onClick={handleExecuteBulkDeleteGames}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-red-500/30 bg-red-500/10 hover:bg-red-500/20 text-xs text-red-300 whitespace-nowrap"
+                title="Удалить выбранные партии из истории"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                Удалить
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Modal for Bulk Profile Selection */}
+      {bulkModalOpen && (
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="w-full max-w-md rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-2xl p-5 space-y-4">
+            <div className="flex items-center justify-between border-b border-[var(--border-hairline)] pb-3">
+              <div className="flex items-center gap-2">
+                <UserCheck className="w-4 h-4 text-[var(--accent-primary)]" />
+                <h3 className="font-bold text-sm">Добавление партий в стиль бота</h3>
+              </div>
+              <button
+                onClick={() => setBulkModalOpen(false)}
+                className="p-1 rounded text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <p className="text-xs text-[var(--text-secondary)]">
+              Будет добавлено партий: <span className="font-mono-num font-bold text-[var(--text-primary)]">{selectedGameIds.size}</span>. Статистика, точность и стиль игры выбранного игрока автоматически обновятся.
+            </p>
+
+            <div className="space-y-3">
+              <div>
+                <label className="block text-[11px] text-[var(--text-muted)] mb-1">
+                  Имя игрока / профиля бота:
+                </label>
+                <input
+                  type="text"
+                  value={bulkPlayerName}
+                  onChange={(e) => setBulkPlayerName(e.target.value)}
+                  placeholder="Например, MaratShachmaty"
+                  className="w-full px-3 py-1.5 rounded border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-xs text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent-primary)]"
+                />
+              </div>
+
+              {suggestedPlayers.length > 0 && (
+                <div>
+                  <span className="text-[11px] text-[var(--text-muted)]">Быстрый выбор из базы:</span>
+                  <div className="flex flex-wrap gap-1.5 mt-1.5">
+                    {suggestedPlayers.map((name) => (
+                      <button
+                        key={name}
+                        type="button"
+                        onClick={() => setBulkPlayerName(name)}
+                        className={`px-2 py-0.5 rounded text-[11px] border transition-colors ${
+                          bulkPlayerName.toLowerCase() === name.toLowerCase()
+                            ? 'border-[var(--accent-primary)] bg-[var(--accent-soft)] text-[var(--text-primary)] font-semibold'
+                            : 'border-[var(--border-hairline)] bg-[var(--bg-surface-alt)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                        }`}
+                      >
+                        {name}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div>
+                <label className="block text-[11px] text-[var(--text-muted)] mb-1">
+                  Сторона игрока в партиях:
+                </label>
+                <select
+                  value={bulkSide}
+                  onChange={(e) => setBulkSide(e.target.value as 'auto' | 'w' | 'b')}
+                  className="w-full px-3 py-1.5 rounded border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-xs text-[var(--text-primary)]"
+                >
+                  <option value="auto">Определять автоматически по имени в партии</option>
+                  <option value="w">Всегда брать ходы Белых</option>
+                  <option value="b">Всегда брать ходы Чёрных</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2 border-t border-[var(--border-hairline)]">
+              <button
+                type="button"
+                onClick={() => setBulkModalOpen(false)}
+                className="px-3 py-1.5 rounded text-xs border border-[var(--border-hairline)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+              >
+                Отмена
+              </button>
+              <button
+                type="button"
+                onClick={handleExecuteBulkAddToProfile}
+                disabled={!bulkPlayerName.trim()}
+                className="px-4 py-1.5 rounded bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] text-white text-xs font-semibold disabled:opacity-50"
+              >
+                Добавить в профиль
+              </button>
+            </div>
           </div>
         </div>
       )}
 
       {/* Games List */}
-      <div className="p-4 space-y-3 max-h-[calc(100vh-240px)] overflow-y-auto">
+      <div className="p-4 overflow-y-auto space-y-3 max-h-[75vh]">
         {savedGames.length === 0 ? (
-          <div className="py-10 px-4 text-center space-y-3">
+          <div className="py-12 text-center space-y-2">
             <div className="text-sm font-semibold text-[var(--text-primary)]">
               История пока пуста
             </div>
-            <p className="text-xs text-[var(--text-muted)] max-w-md mx-auto">
-              После завершения анализа любой партии она автоматически сохранится здесь с точностью, примерным рейтингом и сводкой ходов.
-            </p>
-            <button
-              onClick={onGoToAnalysis}
-              className="px-4 py-2 rounded-md bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] text-white text-xs font-semibold"
-            >
-              Перейти к анализу
-            </button>
+            <div className="text-xs text-[var(--text-muted)] max-w-md mx-auto">
+              Запустите анализ партии на вкладке «Анализ» или воспользуйтесь пакетной загрузкой нескольких партий.
+            </div>
+            <div className="pt-2">
+              <button
+                onClick={onGoToAnalysis}
+                className="px-4 py-2 rounded-md bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] text-white text-xs font-semibold"
+              >
+                Перейти к доске
+              </button>
+            </div>
           </div>
         ) : filteredGames.length === 0 ? (
           <div className="py-8 text-center text-xs text-[var(--text-muted)]">
@@ -304,8 +602,10 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
           </div>
         ) : (
           filteredGames.map(
-            ({ record, whiteProfile, blackProfile, whiteCounts, blackCounts }) => {
+            ({ record, whiteProfile, blackProfile, whiteCounts, blackCounts, links }) => {
               const totalMoves = Math.ceil(record.evaluatedMoves.length / 2);
+              const isSelected = selectedGameIds.has(record.id);
+
               const renderBadges = (counts: Record<MoveClass, number>) => {
                 const entries = SUMMARY_CLASSES.filter((cls) => (counts[cls] || 0) > 0);
                 if (entries.length === 0) {
@@ -337,28 +637,52 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
               return (
                 <div
                   key={record.id}
-                  className="p-3.5 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface-alt)] space-y-2.5"
+                  className={`p-3.5 rounded-lg border transition-colors space-y-2.5 ${
+                    isSelected
+                      ? 'border-[var(--accent-primary)] bg-[var(--accent-primary)]/5'
+                      : 'border-[var(--border-hairline)] bg-[var(--bg-surface-alt)]'
+                  }`}
                 >
-                  {/* Top metadata line (unboxed typography, tabular numerals) */}
+                  {/* Top metadata line with checkbox */}
                   <div className="flex flex-wrap items-start justify-between gap-2">
-                    <div className="min-w-0 space-y-0.5">
-                      <div className="text-sm font-bold text-[var(--text-primary)] truncate">
-                        {record.title}
-                      </div>
-                      <div className="flex flex-wrap items-center gap-2 text-[11px] text-[var(--text-muted)] font-mono-num">
-                        <span>{formatHistoryDate(record.createdAt)}</span>
-                        <span aria-hidden="true">·</span>
-                        <span>{totalMoves} ход.</span>
-                        <span aria-hidden="true">·</span>
-                        <span>гл. {record.targetDepth}</span>
-                        {record.opening && (
-                          <>
-                            <span aria-hidden="true">·</span>
-                            <span className="font-sans text-[var(--text-secondary)]">
-                              {record.opening}
-                            </span>
-                          </>
+                    <div className="flex items-start gap-2.5 min-w-0">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const next = new Set(selectedGameIds);
+                          if (isSelected) next.delete(record.id);
+                          else next.add(record.id);
+                          setSelectedGameIds(next);
+                        }}
+                        className="mt-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)] shrink-0 transition-colors"
+                        title={isSelected ? 'Снять выбор' : 'Выбрать партию'}
+                      >
+                        {isSelected ? (
+                          <CheckSquare className="w-4 h-4 text-[var(--accent-primary)]" />
+                        ) : (
+                          <Square className="w-4 h-4" />
                         )}
+                      </button>
+
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="text-sm font-bold text-[var(--text-primary)] truncate">
+                          {record.title}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2 text-[11px] text-[var(--text-muted)] font-mono-num">
+                          <span>{formatHistoryDate(record.createdAt)}</span>
+                          <span aria-hidden="true">·</span>
+                          <span>{totalMoves} ход.</span>
+                          <span aria-hidden="true">·</span>
+                          <span>гл. {record.targetDepth}</span>
+                          {record.opening && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span className="font-sans text-[var(--text-secondary)]">
+                                {record.opening}
+                              </span>
+                            </>
+                          )}
+                        </div>
                       </div>
                     </div>
 
@@ -480,7 +804,8 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
                   )}
 
                   {/* Players + Elo + Accuracy + Class Symbols */}
-                  <div className="pt-2 border-t border-[var(--border-hairline)] grid grid-cols-1 gap-1.5 text-xs">
+                  <div className="pt-2 border-t border-[var(--border-hairline)] grid grid-cols-1 gap-2 text-xs">
+                    {/* White player row */}
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex items-center gap-2 min-w-0">
                         <span className="font-mono-num text-[11px] text-[var(--text-muted)] w-4 shrink-0">
@@ -505,10 +830,42 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
                             </span>
                           </span>
                         )}
+
+                        {/* Individual White Profile Toggle / Status */}
+                        {links.whiteProfileNames.length > 0 ? (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onToggleGameInProfile(
+                                record,
+                                links.whiteProfileNames[0],
+                                'w'
+                              )
+                            }
+                            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] bg-amber-500/15 border border-amber-500/30 text-amber-300 hover:bg-amber-500/25 transition-colors whitespace-nowrap"
+                            title="Партия включена в профиль бота. Нажмите, чтобы убрать её из профиля."
+                          >
+                            <Star className="w-3 h-3 fill-amber-400 text-amber-400" />
+                            <span>В профиле: {links.whiteProfileNames[0]}</span>
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onToggleGameInProfile(record, record.whiteName, 'w')
+                            }
+                            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] border border-[var(--border-hairline)] text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors whitespace-nowrap"
+                            title={`Добавить ходы Белых в профиль игрока ${record.whiteName}`}
+                          >
+                            <Star className="w-3 h-3" />
+                            <span>В профиль Белых</span>
+                          </button>
+                        )}
                       </div>
                       <div>{renderBadges(whiteCounts)}</div>
                     </div>
 
+                    {/* Black player row */}
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex items-center gap-2 min-w-0">
                         <span className="font-mono-num text-[11px] text-[var(--text-muted)] w-4 shrink-0">
@@ -532,6 +889,37 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
                               (база ~{blackProfile.estimatedElo})
                             </span>
                           </span>
+                        )}
+
+                        {/* Individual Black Profile Toggle / Status */}
+                        {links.blackProfileNames.length > 0 ? (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onToggleGameInProfile(
+                                record,
+                                links.blackProfileNames[0],
+                                'b'
+                              )
+                            }
+                            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] bg-amber-500/15 border border-amber-500/30 text-amber-300 hover:bg-amber-500/25 transition-colors whitespace-nowrap"
+                            title="Партия включена в профиль бота. Нажмите, чтобы убрать её из профиля."
+                          >
+                            <Star className="w-3 h-3 fill-amber-400 text-amber-400" />
+                            <span>В профиле: {links.blackProfileNames[0]}</span>
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onToggleGameInProfile(record, record.blackName, 'b')
+                            }
+                            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] border border-[var(--border-hairline)] text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors whitespace-nowrap"
+                            title={`Добавить ходы Чёрных в профиль игрока ${record.blackName}`}
+                          >
+                            <Star className="w-3 h-3" />
+                            <span>В профиль Чёрных</span>
+                          </button>
                         )}
                       </div>
                       <div className="flex items-center gap-3">
