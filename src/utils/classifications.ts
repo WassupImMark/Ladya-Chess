@@ -806,15 +806,22 @@ export function classifyEvaluatedMove(input: ClassifyMoveInput): {
     netSacrifice >= 1.5 ||
     (seeRiskOnTarget >= 2.5 && (givesCheck || (moverMate1 !== null && moverMate1 > 0)));
 
+  const isQuietStudyMove = !givesCheck && !isCapture && !isCastles && !isQueenPromo;
+  const pv2NotCrushing = pv2MoverCp < 700 && (moverMate2 === null || moverMate2 <= 0);
+  const provenMateShortcut =
+    moverMate1 !== null && moverMate2 !== null && moverMate2 >= moverMate1 + 3;
+
   const hasMateAcceleration =
     moverMate1 !== null &&
     moverMate1 >= 2 &&
     matePreserved &&
     !isQueenPromo &&
-    (moverMate2 === null ||
-      moverMate2 <= 0 ||
-      moverMate2 >= moverMate1 + 2 ||
-      (moverMate2 >= moverMate1 + 1 && (hasWinningSacrifice || tacticalMotif !== null)));
+    (hasWinningSacrifice
+      ? moverMate2 === null || moverMate2 <= 0 || moverMate2 >= moverMate1 + 1
+      : moverMate1 <= 6 &&
+        ((isQuietStudyMove && (moverMate2 === null || moverMate2 <= 0 || moverMate2 >= moverMate1 + 2)) ||
+          provenMateShortcut ||
+          (moverMate1 <= 5 && pv2NotCrushing)));
 
   if (
     ply >= 6 &&
@@ -1371,4 +1378,91 @@ export function computeCalibratedAccuracies(
     purePrecisionAccuracy,
     opponentAccuracyAvg: Number(opponentAccuracyAvg.toFixed(1)),
   };
+}
+
+/**
+ * Ensures a single multi-move forced-mate combination does not award multiple
+ * consecutive `etude_brilliant` badges for setup + continuation steps of the same tactic.
+ * Keeps the strongest climax (preferring real sacrifices, then the decisive final step).
+ */
+export function deduplicateEtudeSequences(moves: EvaluatedMove[]): EvaluatedMove[] {
+  if (moves.length === 0) return moves;
+  const result = moves.map((m) => ({ ...m }));
+
+  for (const side of ['w', 'b'] as const) {
+    const sideIndices: number[] = [];
+    for (let i = 0; i < result.length; i++) {
+      if (result[i].color === side) sideIndices.push(i);
+    }
+
+    let run: number[] = [];
+    const flushRun = () => {
+      if (run.length <= 1) {
+        run = [];
+        return;
+      }
+      let bestIdx = run[run.length - 1];
+      let bestScore = -1;
+      for (const idx of run) {
+        const m = result[idx];
+        const r = m.reason || '';
+        const isSac = r.includes('жертв') || r.includes('превращение');
+        const score = (isSac ? 1000 : 0) + idx; // prefer sacrifice, tiebreak toward climax
+        if (score > bestScore) {
+          bestScore = score;
+          bestIdx = idx;
+        }
+      }
+      for (const idx of run) {
+        if (idx !== bestIdx) {
+          result[idx] = {
+            ...result[idx],
+            classification: 'best',
+            reason: undefined,
+          };
+        }
+      }
+      run = [];
+    };
+
+    for (let k = 0; k < sideIndices.length; k++) {
+      const idx = sideIndices[k];
+      const m = result[idx];
+      if (m.classification !== 'etude_brilliant') {
+        flushRun();
+        continue;
+      }
+      if (run.length === 0) {
+        run.push(idx);
+      } else {
+        const prevIdx = run[run.length - 1];
+        const prevMove = result[prevIdx];
+        const prevMoverMate =
+          prevMove.mateBefore !== null
+            ? side === 'w'
+              ? prevMove.mateBefore
+              : -prevMove.mateBefore
+            : null;
+        const currMoverMate =
+          m.mateBefore !== null ? (side === 'w' ? m.mateBefore : -m.mateBefore) : null;
+        const isAdjacentTurn = m.ply - prevMove.ply <= 2;
+        const sameMateCombo =
+          prevMoverMate !== null &&
+          prevMoverMate > 0 &&
+          currMoverMate !== null &&
+          currMoverMate > 0 &&
+          currMoverMate < prevMoverMate;
+
+        if (isAdjacentTurn && (sameMateCombo || currMoverMate !== null)) {
+          run.push(idx);
+        } else {
+          flushRun();
+          run.push(idx);
+        }
+      }
+    }
+    flushRun();
+  }
+
+  return result;
 }

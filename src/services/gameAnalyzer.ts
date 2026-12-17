@@ -1,6 +1,10 @@
 import { Chess } from 'chess.js';
 import { EvaluatedMove, EngineLine } from '../types/chess';
-import { classifyEvaluatedMove, computePositionComplexity } from '../utils/classifications';
+import {
+  classifyEvaluatedMove,
+  computePositionComplexity,
+  deduplicateEtudeSequences,
+} from '../utils/classifications';
 import { stockfishService } from './stockfishService';
 
 /**
@@ -138,8 +142,8 @@ export async function runTwoPassGameAnalysis(options: {
     return lines;
   };
 
-  // PASS 1: Fast depth-12 scan
-  const evaluated: EvaluatedMove[] = [];
+  // PASS 1: Fast depth scan
+  let evaluated: EvaluatedMove[] = [];
   for (let i = 0; i < plies.length; i++) {
     if (signal.cancelled) break;
     const p = plies[i];
@@ -200,6 +204,9 @@ export async function runTwoPassGameAnalysis(options: {
     evaluated.push(evalMove);
     onMovesUpdated([...evaluated]);
   }
+
+  evaluated = deduplicateEtudeSequences(evaluated);
+  onMovesUpdated([...evaluated]);
 
   // PASS 2: Background refinement of critical/sharp positions up to targetDepth (16-26)
   if (!signal.cancelled && !quickScanOnly && pass2Depth > pass1Depth) {
@@ -277,9 +284,13 @@ export async function runTwoPassGameAnalysis(options: {
         classification: classified.classification,
         reason: classified.reason,
       };
+      evaluated = deduplicateEtudeSequences(evaluated);
       onMovesUpdated([...evaluated]);
     }
   }
+
+  evaluated = deduplicateEtudeSequences(evaluated);
+  onMovesUpdated([...evaluated]);
 
   onProgress({
     phase: 'done',
