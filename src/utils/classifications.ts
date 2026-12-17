@@ -432,6 +432,7 @@ function checkSacrificeAndTacticalMotif(
   afterLine: EngineLine | undefined
 ): {
   netSacrifice: number;
+  destNetSacrifice: number;
   isEqualOrBetterTrade: boolean;
   isCapture: boolean;
   givesCheck: boolean;
@@ -525,6 +526,7 @@ function checkSacrificeAndTacticalMotif(
 
   return {
     netSacrifice,
+    destNetSacrifice,
     isEqualOrBetterTrade,
     isCapture,
     givesCheck,
@@ -670,6 +672,7 @@ export function classifyEvaluatedMove(input: ClassifyMoveInput): {
   const obviousFreeCapture = isObviousFreeCapture(fenBefore, uci, color);
   const {
     netSacrifice,
+    destNetSacrifice,
     isEqualOrBetterTrade,
     isCapture,
     givesCheck,
@@ -798,30 +801,39 @@ export function classifyEvaluatedMove(input: ClassifyMoveInput): {
 
   const isQueenPromo = uci.length > 4 && uci[4] === 'q';
   const effectiveSacSize = Math.max(
-    netSacrifice,
+    destNetSacrifice,
     givesCheck || (moverMate1 !== null && moverMate1 > 0) ? seeRiskOnTarget : 0
   );
-  const hasWinningSacrifice =
-    isUnderpromotion ||
-    netSacrifice >= 1.5 ||
-    (seeRiskOnTarget >= 2.5 && (givesCheck || (moverMate1 !== null && moverMate1 > 0)));
 
-  const isQuietStudyMove = !givesCheck && !isCapture && !isCastles && !isQueenPromo;
-  const pv2NotCrushing = pv2MoverCp < 700 && (moverMate2 === null || moverMate2 <= 0);
-  const provenMateShortcut =
-    moverMate1 !== null && moverMate2 !== null && moverMate2 >= moverMate1 + 3;
-
-  const hasMateAcceleration =
+  // Case 1: Real sacrifice leading to forced checkmate (e.g. smothered mate Queen sacrifice Qg1+!)
+  const hasForcedMateSacrifice =
     moverMate1 !== null &&
-    moverMate1 >= 2 &&
+    moverMate1 > 0 &&
+    moverMate1 <= 6 &&
     matePreserved &&
-    !isQueenPromo &&
-    (hasWinningSacrifice
-      ? moverMate2 === null || moverMate2 <= 0 || moverMate2 >= moverMate1 + 1
-      : moverMate1 <= 6 &&
-        ((isQuietStudyMove && (moverMate2 === null || moverMate2 <= 0 || moverMate2 >= moverMate1 + 2)) ||
-          provenMateShortcut ||
-          (moverMate1 <= 5 && pv2NotCrushing)));
+    (effectiveSacSize >= 2.0 || (givesCheck && isTrueSacrifice));
+
+  // Case 2: Deep quiet study move that weaves an inescapable mating net where 2nd line doesn't or is far slower
+  const isQuietStudyMove = !givesCheck && !isCapture && !isCastles && !isQueenPromo;
+  const hasQuietMateNet =
+    moverMate1 !== null &&
+    moverMate1 > 0 &&
+    moverMate1 <= 5 &&
+    matePreserved &&
+    isQuietStudyMove &&
+    (moverMate2 === null || moverMate2 <= 0 || moverMate2 >= moverMate1 + 3) &&
+    gapToSecond >= 10;
+
+  // Case 3: Genuine piece sacrifice directly on destination square in a close/sharp material position (not when already +7 ahead!)
+  const hasSharpWinningSacrifice =
+    (moverMate1 === null || moverMate1 <= 0) &&
+    matLeadBefore <= 2.5 &&
+    destNetSacrifice >= 2.5 &&
+    gapToSecond >= 8.0 &&
+    complexity >= 36;
+
+  const isEtudeMove =
+    isUnderpromotion || hasForcedMateSacrifice || hasQuietMateNet || hasSharpWinningSacrifice;
 
   if (
     ply >= 6 &&
@@ -833,7 +845,7 @@ export function classifyEvaluatedMove(input: ClassifyMoveInput): {
     !obviousFreeCapture &&
     !isRecapture &&
     !isEqualOrBetterTrade &&
-    (hasWinningSacrifice || hasMateAcceleration)
+    isEtudeMove
   ) {
     const mateCompareDesc =
       moverMate1 !== null && moverMate1 > 0
@@ -843,11 +855,11 @@ export function classifyEvaluatedMove(input: ClassifyMoveInput): {
         : '';
     const etudeReason = isUnderpromotion
       ? `Этюдное слабое превращение в выигранной позиции${mateCompareDesc}.`
-      : hasWinningSacrifice && moverMate1 !== null && moverMate1 > 0
+      : hasForcedMateSacrifice
         ? `Этюдная жертва (~${effectiveSacSize.toFixed(1)} пеш.) с форсированным матом в ${moverMate1} ход.${mateCompareDesc}.`
-        : hasWinningSacrifice
-          ? `Этюдная жертва (~${effectiveSacSize.toFixed(1)} пеш.) для чёткой реализации перевеса (сложность ${complexity}/100).`
-          : `Этюдное ускорение мата (мат в ${moverMate1} ход.)${mateCompareDesc}.`;
+        : hasQuietMateNet
+          ? `Этюдное тихое плетение матовой сети (мат в ${moverMate1} ход.)${mateCompareDesc}.`
+          : `Этюдная жертва (~${destNetSacrifice.toFixed(1)} пеш.) для форсированной победы (сложность ${complexity}/100).`;
 
     return {
       classification: 'etude_brilliant',
