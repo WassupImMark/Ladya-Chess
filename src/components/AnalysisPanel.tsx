@@ -7,6 +7,8 @@ import {
   ChevronLast,
   ChevronLeft,
   ChevronRight,
+  ChevronsLeft,
+  ChevronsRight,
   RotateCcw,
   BarChart3,
   ListTree,
@@ -48,6 +50,10 @@ interface AnalysisPanelProps {
   isAnalyzing: boolean;
   analysisProgress: AnalysisProgress | null;
   targetDepth: number;
+  quickScanDepth: number;
+  quickScanOnly: boolean;
+  multiPv: number;
+  nativeEngineName?: string | null;
   liveLines: EngineLine[];
   isLiveEvaluating: boolean;
   whiteName: string;
@@ -206,6 +212,10 @@ export const AnalysisPanel: React.FC<AnalysisPanelProps> = ({
   isAnalyzing,
   analysisProgress,
   targetDepth,
+  quickScanDepth,
+  quickScanOnly,
+  multiPv,
+  nativeEngineName,
   liveLines,
   isLiveEvaluating,
   whiteName,
@@ -234,6 +244,7 @@ export const AnalysisPanel: React.FC<AnalysisPanelProps> = ({
   const [pgnMenuOpen, setPgnMenuOpen] = useState(false);
   const [pgnDownloadedMode, setPgnDownloadedMode] = useState<'clean' | 'annotated' | null>(null);
   const pgnMenuRef = useRef<HTMLDivElement>(null);
+  const notationContainerRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (!pgnMenuOpen) return;
@@ -324,6 +335,49 @@ export const AnalysisPanel: React.FC<AnalysisPanelProps> = ({
     );
   }, [evaluatedMoves]);
 
+  const importantMoves = useMemo(() => {
+    return evaluatedMoves.filter(
+      (m) =>
+        m.classification === 'true_brilliant' ||
+        m.classification === 'brilliant' ||
+        m.classification === 'tactical_shot' ||
+        m.classification === 'quiet_move' ||
+        m.classification === 'great' ||
+        m.classification === 'missed_win' ||
+        m.classification === 'missed_opportunity' ||
+        m.classification === 'mistake' ||
+        m.classification === 'blunder'
+    );
+  }, [evaluatedMoves]);
+
+  const jumpImportantMove = (direction: -1 | 1) => {
+    if (importantMoves.length === 0) return;
+    if (isInVariation) onExitVariation();
+    if (direction > 0) {
+      const next = importantMoves.find((m) => m.ply > currentPly) || importantMoves[0];
+      onSelectPly(next.ply);
+    } else {
+      const prevList = importantMoves.filter((m) => m.ply < currentPly);
+      const prev = prevList.length > 0 ? prevList[prevList.length - 1] : importantMoves[importantMoves.length - 1];
+      onSelectPly(prev.ply);
+    }
+  };
+
+  useEffect(() => {
+    if (subView !== 'notation') return;
+    const container = notationContainerRef.current;
+    if (!container) return;
+    const targetPly = isInVariation && variationAnchorPly ? variationAnchorPly : currentPly;
+    if (targetPly <= 0) {
+      container.scrollTo({ top: 0, behavior: 'smooth' });
+      return;
+    }
+    const activeBtn = container.querySelector<HTMLElement>(`[data-ply="${targetPly}"]`);
+    if (activeBtn) {
+      activeBtn.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    }
+  }, [currentPly, isInVariation, variationAnchorPly, subView, onlyNotableMoves]);
+
   const jumpToNextClass = (cls: MoveClass) => {
     const matches = evaluatedMoves.filter((m) => m.classification === cls);
     if (matches.length === 0) return;
@@ -361,7 +415,11 @@ export const AnalysisPanel: React.FC<AnalysisPanelProps> = ({
               className="inline-flex items-center gap-2 px-3.5 py-2 rounded-md bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] text-white text-xs font-semibold disabled:opacity-45 transition-colors whitespace-nowrap shrink-0"
             >
               <Play className="w-3.5 h-3.5" />
-              Анализировать (гл. {targetDepth})
+              {quickScanOnly
+                ? `Быстрый скан (гл. ${quickScanDepth})`
+                : quickScanDepth < targetDepth
+                  ? `Анализ (гл. ${quickScanDepth}→${targetDepth})`
+                  : `Анализ (гл. ${targetDepth})`}
             </button>
           ) : (
             <button
@@ -891,8 +949,12 @@ export const AnalysisPanel: React.FC<AnalysisPanelProps> = ({
           {/* Clickable Multi-PV Engine Lines */}
           <div className="px-4 py-2 border-b border-[var(--border-hairline)] bg-[var(--bg-surface-alt)] space-y-1">
             <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)]">
-              <span>Линии Stockfish 19 (клик по линии сыграет ход)</span>
-              <span className="font-mono-num">
+              <span className="truncate">
+                {nativeEngineName
+                  ? `Линии (${nativeEngineName}) · клик сыграет ход`
+                  : 'Линии Stockfish · клик по линии сыграет ход'}
+              </span>
+              <span className="font-mono-num shrink-0">
                 {isLiveEvaluating ? 'Расчёт...' : displayLines[0] ? `гл. ${displayLines[0].depth}` : 'Готово'}
               </span>
             </div>
@@ -902,7 +964,7 @@ export const AnalysisPanel: React.FC<AnalysisPanelProps> = ({
               </div>
             ) : (
               <div className="space-y-0.5">
-                {displayLines.slice(0, 3).map((line) => (
+                {displayLines.slice(0, multiPv).map((line) => (
                   <button
                     key={line.multipv}
                     onClick={() => {
@@ -952,7 +1014,7 @@ export const AnalysisPanel: React.FC<AnalysisPanelProps> = ({
             </div>
           )}
 
-          <div className="flex-1 overflow-y-auto px-2 py-1.5 min-h-[160px]">
+          <div ref={notationContainerRef} className="flex-1 overflow-y-auto px-2 py-1.5 min-h-[160px]">
             {moveRows.length === 0 ? (
               <div className="h-full flex items-center justify-center text-xs text-[var(--text-muted)] p-4 text-center">
                 {onlyNotableMoves
@@ -978,6 +1040,7 @@ export const AnalysisPanel: React.FC<AnalysisPanelProps> = ({
 
                       {row.white ? (
                         <button
+                          data-ply={row.white.ply}
                           onClick={() => {
                             if (isInVariation) onExitVariation();
                             onSelectPly(row.white!.ply);
@@ -1007,6 +1070,7 @@ export const AnalysisPanel: React.FC<AnalysisPanelProps> = ({
 
                       {row.black ? (
                         <button
+                          data-ply={row.black.ply}
                           onClick={() => {
                             if (isInVariation) onExitVariation();
                             onSelectPly(row.black!.ply);
@@ -1042,8 +1106,18 @@ export const AnalysisPanel: React.FC<AnalysisPanelProps> = ({
         </>
       )}
 
-      {/* Playback Controls (Variation-aware when inside branch) */}
+      {/* Playback Controls (Variation-aware + Important Move Jumps) */}
       <div className="p-2 border-t border-[var(--border-hairline)] bg-[var(--bg-surface-alt)] flex items-center justify-between gap-1">
+        {importantMoves.length > 0 && (
+          <button
+            onClick={() => jumpImportantMove(-1)}
+            className="px-2 py-2 rounded hover:bg-[var(--bg-hover)] inline-flex items-center gap-1 text-[11px] font-medium text-[var(--text-secondary)] whitespace-nowrap shrink-0"
+            title="Предыдущая ошибка или яркий ход"
+          >
+            <ChevronsLeft className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">Важный</span>
+          </button>
+        )}
         <button
           onClick={() => (isInVariation ? onExitVariation() : onSelectPly(0))}
           disabled={!isInVariation && currentPly === 0}
@@ -1095,6 +1169,16 @@ export const AnalysisPanel: React.FC<AnalysisPanelProps> = ({
         >
           <ChevronLast className="w-4 h-4" />
         </button>
+        {importantMoves.length > 0 && (
+          <button
+            onClick={() => jumpImportantMove(1)}
+            className="px-2 py-2 rounded hover:bg-[var(--bg-hover)] inline-flex items-center gap-1 text-[11px] font-medium text-[var(--text-secondary)] whitespace-nowrap shrink-0"
+            title="Следующая ошибка или яркий ход"
+          >
+            <span className="hidden sm:inline">Важный</span>
+            <ChevronsRight className="w-3.5 h-3.5" />
+          </button>
+        )}
       </div>
     </div>
   );

@@ -242,6 +242,7 @@ export interface SavedGameRecord {
   blackName: string;
   whiteElo?: number;
   blackElo?: number;
+  opening?: string;
   result: string;
   pgn: string;
   createdAt: number;
@@ -265,6 +266,8 @@ export interface AppSettings {
   boardTheme: BoardTheme;
   pieceStyle: PieceStyle;
   analysisDepth: number;
+  quickScanDepth: number;
+  quickScanOnly: boolean;
   multiPv: number;
   soundEnabled: boolean;
   showBestMoveArrow: boolean;
@@ -273,4 +276,4 @@ export interface AppSettings {
   nativeHashMb?: number;
 }
 
-export type ActiveTab = 'analysis' | 'profile' | 'bots' | 'database';
+export type ActiveTab = 'analysis' | 'history' | 'profile' | 'bots' | 'database';

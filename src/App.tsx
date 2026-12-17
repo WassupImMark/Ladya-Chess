@@ -53,6 +53,7 @@ import { BotsPanel } from './components/BotsPanel';
 import { DatabasePanel } from './components/DatabasePanel';
 import { LoadGameModal } from './components/LoadGameModal';
 import { SettingsModal } from './components/SettingsModal';
+import { HistoryPanel } from './components/HistoryPanel';
 
 const DEFAULT_CUSTOM_TRAITS: Record<TraitKey, number> = {
   exchangeAppetite: 50,
@@ -149,12 +150,14 @@ export default function App() {
   const [liveLinesFen, setLiveLinesFen] = useState<string>('');
   const [isLiveEvaluating, setIsLiveEvaluating] = useState(false);
   const [nativeEngineAvailable, setNativeEngineAvailable] = useState(false);
+  const [nativeEngineName, setNativeEngineName] = useState<string | null>(null);
 
   useEffect(() => {
     let active = true;
     stockfishService.getNativeStatus().then((st) => {
       if (!active) return;
       setNativeEngineAvailable(st.available);
+      setNativeEngineName(st.engineName);
       if (st.available && (settings.nativeThreads || settings.nativeHashMb)) {
         stockfishService.configureNativeEngine(
           settings.nativeThreads,
@@ -339,7 +342,11 @@ export default function App() {
     const liveDepth = nativeEngineAvailable ? 16 : 12;
     const timer = window.setTimeout(async () => {
       try {
-        const lines = await stockfishService.evaluatePosition(currentFen, liveDepth, 3);
+        const lines = await stockfishService.evaluatePosition(
+          currentFen,
+          liveDepth,
+          settings.multiPv
+        );
         if (!cancelled) {
           setLiveLines(lines);
           setLiveLinesFen(currentFen);
@@ -355,7 +362,15 @@ export default function App() {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [currentFen, isAnalyzing, isBotThinking, botConfig.enabledWhite, botConfig.enabledBlack, nativeEngineAvailable]);
+  }, [
+    currentFen,
+    isAnalyzing,
+    isBotThinking,
+    botConfig.enabledWhite,
+    botConfig.enabledBlack,
+    nativeEngineAvailable,
+    settings.multiPv,
+  ]);
 
   const exitVariation = useCallback(() => {
     variationTokenRef.current += 1;
@@ -736,12 +751,22 @@ export default function App() {
     analysisSignalRef.current = { cancelled: false };
     setIsAnalyzing(true);
     setEvaluatedMoves([]);
-    setAnalysisProgress({ phase: 'pass1', completed: 0, total: moves.length, currentDepth: 12 });
+    const startPass1Depth = settings.quickScanOnly
+      ? settings.quickScanDepth
+      : Math.min(settings.quickScanDepth, settings.analysisDepth);
+    setAnalysisProgress({
+      phase: 'pass1',
+      completed: 0,
+      total: moves.length,
+      currentDepth: startPass1Depth,
+    });
 
     try {
       const finalEvaluated = await runTwoPassGameAnalysis({
         plies: moves,
         targetDepth: settings.analysisDepth,
+        quickScanDepth: settings.quickScanDepth,
+        quickScanOnly: settings.quickScanOnly,
         multiPv: settings.multiPv,
         signal: analysisSignalRef.current,
         onProgress: (p) => setAnalysisProgress(p),
@@ -774,10 +799,11 @@ export default function App() {
           blackName: gameMeta.blackName,
           whiteElo: gameMeta.whiteElo,
           blackElo: gameMeta.blackElo,
+          opening: gameMeta.opening,
           result: gameMeta.result,
           pgn: chess.pgn(),
           createdAt: Date.now(),
-          targetDepth: settings.analysisDepth,
+          targetDepth: settings.quickScanOnly ? settings.quickScanDepth : settings.analysisDepth,
           evaluatedMoves: finalEvaluated,
           whiteProfile: wProf,
           blackProfile: bProf,
@@ -818,6 +844,27 @@ export default function App() {
       saveProfiles(next);
       return next;
     });
+  };
+
+  const handleOpenSavedGame = (record: SavedGameRecord) => {
+    handleLoadPgn(record.pgn, record.title);
+    setEvaluatedMoves(record.evaluatedMoves);
+    setCurrentWhiteProfile(record.whiteProfile || null);
+    setCurrentBlackProfile(record.blackProfile || null);
+    setActiveTab('analysis');
+  };
+
+  const handleDeleteSavedGame = (id: string) => {
+    setSavedGames((prev) => {
+      const next = prev.filter((g) => g.id !== id);
+      saveGames(next);
+      return next;
+    });
+  };
+
+  const handleClearHistory = () => {
+    setSavedGames([]);
+    saveGames([]);
   };
 
   const handleUseProfileInBot = (profile: PlayerStyleProfile, side: 'w' | 'b') => {
@@ -988,11 +1035,12 @@ export default function App() {
             Ладья Анализ
           </button>
 
-          {/* Zone 2: 4 Single-line Navigation Links */}
+          {/* Zone 2: 5 Single-line Navigation Links */}
           <nav className="hidden md:flex items-center gap-6 text-sm font-medium">
             {(
               [
                 { id: 'analysis' as ActiveTab, label: 'Анализ партии' },
+                { id: 'history' as ActiveTab, label: 'История партий' },
                 { id: 'profile' as ActiveTab, label: 'Профиль и статы' },
                 { id: 'bots' as ActiveTab, label: 'Адаптивные боты' },
                 { id: 'database' as ActiveTab, label: 'База и дебюты' },
@@ -1028,6 +1076,7 @@ export default function App() {
           {(
             [
               { id: 'analysis' as ActiveTab, label: 'Анализ' },
+              { id: 'history' as ActiveTab, label: 'История' },
               { id: 'profile' as ActiveTab, label: 'Профиль' },
               { id: 'bots' as ActiveTab, label: 'Боты' },
               { id: 'database' as ActiveTab, label: 'База' },
@@ -1066,27 +1115,6 @@ export default function App() {
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            {savedGames.length > 0 && (
-              <select
-                value=""
-                onChange={(e) => {
-                  const found = savedGames.find((g) => g.id === e.target.value);
-                  if (!found) return;
-                  handleLoadPgn(found.pgn, found.title);
-                  setEvaluatedMoves(found.evaluatedMoves);
-                  setCurrentWhiteProfile(found.whiteProfile || null);
-                  setCurrentBlackProfile(found.blackProfile || null);
-                }}
-                className="px-2.5 py-1.5 rounded border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-xs max-w-[190px]"
-              >
-                <option value="">История ({savedGames.length})</option>
-                {savedGames.map((g) => (
-                  <option key={g.id} value={g.id}>
-                    {g.title}
-                  </option>
-                ))}
-              </select>
-            )}
 
             <button
               onClick={() => setOrientation((o) => (o === 'w' ? 'b' : 'w'))}
@@ -1253,6 +1281,10 @@ export default function App() {
                   isAnalyzing={isAnalyzing}
                   analysisProgress={analysisProgress}
                   targetDepth={settings.analysisDepth}
+                  quickScanDepth={settings.quickScanDepth}
+                  quickScanOnly={settings.quickScanOnly}
+                  multiPv={settings.multiPv}
+                  nativeEngineName={nativeEngineAvailable ? nativeEngineName : null}
                   liveLines={liveLines}
                   isLiveEvaluating={isLiveEvaluating}
                   whiteName={gameMeta.whiteName}
@@ -1277,6 +1309,16 @@ export default function App() {
                   onExportPgn={handleExportPgn}
                 />
               </div>
+            )}
+
+            {activeTab === 'history' && (
+              <HistoryPanel
+                savedGames={savedGames}
+                onOpenGame={handleOpenSavedGame}
+                onDeleteGame={handleDeleteSavedGame}
+                onClearHistory={handleClearHistory}
+                onGoToAnalysis={() => setActiveTab('analysis')}
+              />
             )}
 
             {activeTab === 'profile' && (
@@ -1355,7 +1397,13 @@ export default function App() {
 
       <SettingsModal
         open={settingsModalOpen}
-        onClose={() => setSettingsModalOpen(false)}
+        onClose={() => {
+          setSettingsModalOpen(false);
+          stockfishService.getNativeStatus().then((st) => {
+            setNativeEngineAvailable(st.available);
+            setNativeEngineName(st.engineName);
+          });
+        }}
         settings={settings}
         onChangeSettings={setSettings}
         onDataImported={() => {

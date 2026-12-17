@@ -102,15 +102,27 @@ export interface AnalysisProgress {
 export async function runTwoPassGameAnalysis(options: {
   plies: ParsedPly[];
   targetDepth: number;
+  quickScanDepth?: number;
+  quickScanOnly?: boolean;
   multiPv: number;
   signal: { cancelled: boolean };
   onProgress: (progress: AnalysisProgress) => void;
   onMovesUpdated: (moves: EvaluatedMove[]) => void;
 }): Promise<EvaluatedMove[]> {
-  const { plies, targetDepth, multiPv, signal, onProgress, onMovesUpdated } = options;
+  const {
+    plies,
+    targetDepth,
+    quickScanDepth = 10,
+    quickScanOnly = false,
+    multiPv,
+    signal,
+    onProgress,
+    onMovesUpdated,
+  } = options;
   if (plies.length === 0) return [];
 
-  const pass1Depth = Math.min(12, targetDepth);
+  const safeQuickDepth = Math.max(6, Math.min(14, Math.round(quickScanDepth)));
+  const pass1Depth = quickScanOnly ? safeQuickDepth : Math.min(safeQuickDepth, targetDepth);
   const pass2Depth = Math.max(pass1Depth, targetDepth);
 
   // Cache evaluated FENs across adjacent moves so fenAfter(i) == fenBefore(i+1)
@@ -189,8 +201,8 @@ export async function runTwoPassGameAnalysis(options: {
     onMovesUpdated([...evaluated]);
   }
 
-  // PASS 2: Background refinement of critical/sharp positions up to targetDepth (16-18+)
-  if (!signal.cancelled && pass2Depth > pass1Depth) {
+  // PASS 2: Background refinement of critical/sharp positions up to targetDepth (16-26)
+  if (!signal.cancelled && !quickScanOnly && pass2Depth > pass1Depth) {
     const criticalIndices: number[] = [];
     for (let i = 0; i < evaluated.length; i++) {
       const m = evaluated[i];
@@ -272,7 +284,7 @@ export async function runTwoPassGameAnalysis(options: {
     phase: 'done',
     completed: evaluated.length,
     total: evaluated.length,
-    currentDepth: pass2Depth,
+    currentDepth: quickScanOnly ? pass1Depth : pass2Depth,
   });
 
   return evaluated;

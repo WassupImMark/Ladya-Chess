@@ -177,26 +177,83 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
             </div>
 
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between text-xs">
-                <span className="font-bold">Глубина 2-го прохода Stockfish</span>
-                <span className="font-mono-num font-bold text-[var(--accent-primary)]">
-                  {settings.analysisDepth}
-                </span>
+            <div className="space-y-3 p-3 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface-alt)]">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-bold">Быстрый скан (1-й проход)</span>
+                    <span className="font-mono-num font-bold text-[var(--accent-primary)]">
+                      гл. {settings.quickScanDepth}
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={6}
+                    max={14}
+                    value={settings.quickScanDepth}
+                    onChange={(e) =>
+                      onChangeSettings({ ...settings, quickScanDepth: Number(e.target.value) })
+                    }
+                    className="w-full accent-[var(--accent-primary)]"
+                  />
+                </div>
+
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-bold">Линии движка (MultiPV)</span>
+                    <span className="font-mono-num font-bold text-[var(--accent-primary)]">
+                      {settings.multiPv}
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={1}
+                    max={6}
+                    value={settings.multiPv}
+                    onChange={(e) =>
+                      onChangeSettings({ ...settings, multiPv: Number(e.target.value) })
+                    }
+                    className="w-full accent-[var(--accent-primary)]"
+                  />
+                </div>
               </div>
-              <input
-                type="range"
-                min={12}
-                max={nativeStatus?.available ? 26 : 22}
-                value={settings.analysisDepth}
-                onChange={(e) =>
-                  onChangeSettings({ ...settings, analysisDepth: Number(e.target.value) })
-                }
-                className="w-full accent-[var(--accent-primary)]"
-              />
-              <div className="text-[11px] text-[var(--text-muted)]">
-                1-й проход: гл. 12 (быстро) · 2-й проход: критические позиции до гл. {settings.analysisDepth}
+
+              <div className="space-y-1">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-bold">Глубина 2-го прохода (уточнение критических позиций)</span>
+                  <span className="font-mono-num font-bold text-[var(--accent-primary)]">
+                    {settings.quickScanOnly ? 'Откл.' : `гл. ${settings.analysisDepth}`}
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={12}
+                  max={nativeStatus?.available ? 26 : 22}
+                  disabled={settings.quickScanOnly}
+                  value={settings.analysisDepth}
+                  onChange={(e) =>
+                    onChangeSettings({ ...settings, analysisDepth: Number(e.target.value) })
+                  }
+                  className="w-full accent-[var(--accent-primary)] disabled:opacity-40"
+                />
               </div>
+
+              <label className="flex items-center justify-between gap-2 pt-1 border-t border-[var(--border-hairline)] text-xs cursor-pointer">
+                <div>
+                  <div className="font-semibold">Только быстрый скан (1 проход)</div>
+                  <div className="text-[11px] text-[var(--text-muted)]">
+                    Пропускает глубокий 2-й проход — идеально для мгновенной проверки длинных партий
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={settings.quickScanOnly}
+                  onChange={(e) =>
+                    onChangeSettings({ ...settings, quickScanOnly: e.target.checked })
+                  }
+                  className="accent-[var(--accent-primary)] w-4 h-4 shrink-0"
+                />
+              </label>
             </div>
 
             {/* Native Desktop Engine Card */}

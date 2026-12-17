@@ -21,6 +21,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   boardTheme: 'emerald',
   pieceStyle: 'cburnett',
   analysisDepth: 17,
+  quickScanDepth: 10,
+  quickScanOnly: false,
   multiPv: 4,
   soundEnabled: true,
   showBestMoveArrow: true,
@@ -44,13 +46,16 @@ export function loadSettings(): AppSettings {
   try {
     const raw = localStorage.getItem(KEYS.SETTINGS);
     if (!raw) return DEFAULT_SETTINGS;
-    const merged = { ...DEFAULT_SETTINGS, ...JSON.parse(raw) };
+    const merged: AppSettings = { ...DEFAULT_SETTINGS, ...JSON.parse(raw) };
     const ps = String(merged.pieceStyle || 'cburnett');
     if (ps === 'classic') merged.pieceStyle = 'cburnett';
     else if (ps === 'neo') merged.pieceStyle = 'alpha';
     else if (!['cburnett', 'merida', 'alpha', 'california'].includes(ps)) {
       merged.pieceStyle = 'cburnett';
     }
+    merged.quickScanDepth = Math.max(6, Math.min(14, Number(merged.quickScanDepth) || 10));
+    merged.quickScanOnly = Boolean(merged.quickScanOnly);
+    merged.multiPv = Math.max(1, Math.min(6, Number(merged.multiPv) || 4));
     return merged;
   } catch {
     return DEFAULT_SETTINGS;
