@@ -11,6 +11,7 @@ import {
   computeCalibratedAccuracies,
   detectGamePhaseBoundaries,
   estimatePerformanceElo,
+  expectedAccuracyForElo,
   moveAccuracyFromWinLoss,
   ORDERED_MOVE_CLASSES,
 } from './classifications';
@@ -330,6 +331,96 @@ export function assignStyleTitle(
   };
 }
 
+/**
+ * Elo-relative reference norms (400..2850) so all 16 traits score `50` when matching typical play at that Elo.
+ */
+export function getEloExpectedNorms(elo: number): {
+  accuracy: number;
+  complexAcc: number;
+  defenseAcc: number;
+  conversionAcc: number;
+  endgameAcc: number;
+  openingAcc: number;
+  consistency: number;
+  blunderComplexity: number;
+  nonObviousRate: number;
+  exchangeRate: number;
+  pawnCare: number;
+  activity: number;
+  initiativeRate: number;
+  kingAggression: number;
+  sacRate: number;
+  castlingMove: number;
+} {
+  const t = Math.max(0, Math.min(1, (elo - 450) / 2050)); // 0 at 450 Elo -> 1 at 2500 Elo
+  return {
+    accuracy: expectedAccuracyForElo(elo),
+    complexAcc: 42 + t * 48,        // 42% at 450 -> 90% at 2500
+    defenseAcc: 40 + t * 44,        // 40% at 450 -> 84% at 2500
+    conversionAcc: 50 + t * 44,     // 50% at 450 -> 94% at 2500
+    endgameAcc: 48 + t * 44,        // 48% at 450 -> 92% at 2500
+    openingAcc: 54 + t * 40,        // 54% at 450 -> 94% at 2500
+    consistency: 34 + t * 52,       // 34 at 450 -> 86 at 2500
+    blunderComplexity: 26 + t * 48, // 26 at 450 -> 74 at 2500
+    nonObviousRate: 0.14 + t * 0.56,// 14% at 450 -> 70% at 2500
+    exchangeRate: 0.44 - t * 0.08,  // 44% captures at low Elo -> 36% at GM
+    pawnCare: 50 + t * 32,          // 50 at 450 -> 82 at 2500
+    activity: 46 + t * 24,          // 46 at 450 -> 70 at 2500
+    initiativeRate: 0.42 + t * 0.18,// 0.42 -> 0.60
+    kingAggression: 46 + t * 14,    // 46 -> 60
+    sacRate: 44 + t * 16,           // 44 -> 60
+    castlingMove: 13 - t * 5.5,     // move 13 at 450 -> move 7.5 at 2500
+  };
+}
+
+/**
+ * Computes Humanity Score (0..100): high for fallible amateur chess (500–900 Elo), low for near-engine precision.
+ */
+export function computeHumanityScore(
+  elo: number,
+  consistency?: number | null,
+  blunderComplexity?: number | null
+): number {
+  const t = Math.max(0, Math.min(1, (elo - 450) / 2150));
+  let score = 86 - t * 76; // ~82 at 550 Elo, ~55 at 1300 Elo, ~24 at 2200 Elo, ~10 at 2600 Elo
+  if (typeof consistency === 'number' && Number.isFinite(consistency)) {
+    score += (50 - consistency) * 0.22;
+  }
+  if (typeof blunderComplexity === 'number' && Number.isFinite(blunderComplexity)) {
+    score += (50 - blunderComplexity) * 0.14;
+  }
+  return Math.round(Math.max(4, Math.min(98, score)));
+}
+
+/**
+ * Elo-scaled fallback trait vector when a profile lacks samples (e.g. 0/3) so bots never revert to GM defaults.
+ */
+export function getEloBaselineTraits(elo: number): Record<TraitKey, number> {
+  const t = Math.max(0, Math.min(1, (elo - 450) / 2050));
+  return {
+    exchangeAppetite: Math.round(56 - t * 10),
+    pawnStructureCare: Math.round(34 + t * 34),
+    earlyCastling: Math.round(38 + t * 38),
+    nonObviousTactics: Math.round(28 + t * 44),
+    tacticalDepth: Math.round(30 + t * 44),
+    kingAggression: Math.round(52 + t * 6),
+    complexityComposure: Math.round(32 + t * 42),
+    blunderComplexity: Math.round(28 + t * 46),
+    endgameTechnique: Math.round(30 + t * 44),
+    openingDiscipline: Math.round(34 + t * 42),
+    pieceActivity: Math.round(40 + t * 28),
+    sacrificialBoldness: Math.round(46 + t * 10),
+    defensiveResilience: Math.round(32 + t * 40),
+    advantageConversion: Math.round(34 + t * 44),
+    initiativeDrive: Math.round(48 + t * 12),
+    calculationConsistency: Math.round(30 + t * 48),
+  };
+}
+
+function eloRelativeScore(observed: number, expectedAtElo: number, spread = 24): number {
+  return Math.max(4, Math.min(98, 50 + ((observed - expectedAtElo) / Math.max(0.05, spread)) * 30));
+}
+
 export function computeStyleAccuracyOffset(traits: Record<TraitKey, TraitMetric>): number {
   let biasEnergy = 0;
   for (const key of ALL_TRAIT_KEYS) {
@@ -374,12 +465,23 @@ export function buildPlayerStyleProfile(
   playerName: string,
   moves: EvaluatedMove[],
   color: 'w' | 'b',
-  id?: string
+  id?: string,
+  pgnElo?: number,
+  opponentPgnElo?: number
 ): PlayerStyleProfile {
   const playerMoves = moves.filter((m) => m.color === color);
-  const { rawAccuracy, calibratedAccuracy, opponentAccuracyAvg } = computeCalibratedAccuracies(moves, color);
+  const { rawAccuracy, calibratedAccuracy, opponentAccuracyAvg } = computeCalibratedAccuracies(
+    moves,
+    color,
+    opponentPgnElo
+  );
   const phaseAccuracies = computePhaseAccuracies(moves, color);
-  const estimatedElo = estimatePerformanceElo(moves, color, calibratedAccuracy);
+  const estimatedElo = estimatePerformanceElo(moves, color, calibratedAccuracy, pgnElo);
+  const referenceElo =
+    pgnElo && Number.isFinite(pgnElo) && pgnElo >= 300
+      ? Math.round((pgnElo * 0.65 + estimatedElo * 0.35) / 10) * 10
+      : estimatedElo;
+  const norms = getEloExpectedNorms(referenceElo);
   const { openingEndPly, endgameStartPly } = detectGamePhaseBoundaries(moves);
 
   const moveCounts = emptyMoveCounts();
@@ -524,10 +626,16 @@ export function buildPlayerStyleProfile(
       errorComplexitySum += m.complexity;
     }
 
-    // 8. Endgame technique
+    // 8. Endgame technique (downweight trivial -40/+40 mop-up moves unless a blunder/missed_win happened)
     if (m.ply >= endgameStartPly) {
-      endgameSamples++;
-      endgameAccSum += moveAcc;
+      const trivialMopUp =
+        (m.winProbBefore >= 94 || m.winProbBefore <= 6) &&
+        m.classification !== 'blunder' &&
+        m.classification !== 'missed_win';
+      if (!trivialMopUp) {
+        endgameSamples++;
+        endgameAccSum += moveAcc;
+      }
     }
 
     // 9. Opening discipline
@@ -551,13 +659,14 @@ export function buildPlayerStyleProfile(
       activitySum += centralization * 0.6 + forwardPush * 0.4;
     }
 
-    // 11. Sacrificial boldness
+    // 11. Sacrificial boldness (penalize unsound blunders disguised as sacrifices)
     if (m.ply >= 6) {
       sacSamples++;
       if (m.classification === 'true_brilliant') sacScoreSum += 100;
       else if (m.classification === 'brilliant') sacScoreSum += 95;
       else if (m.complexity >= 55 && m.winProbLoss <= 4) sacScoreSum += 68;
-      else if (m.san.includes('+')) sacScoreSum += 62;
+      else if (m.san.includes('+') && m.winProbLoss <= 8) sacScoreSum += 62;
+      else if (m.classification === 'blunder') sacScoreSum += 26;
       else sacScoreSum += 38;
     }
 
@@ -571,8 +680,9 @@ export function buildPlayerStyleProfile(
     if (m.winProbBefore >= 68) {
       conversionSamples++;
       let conv = moveAcc;
-      if (m.classification === 'missed_win') conv = Math.min(conv, 22);
-      else if (m.classification === 'blunder') conv = Math.min(conv, 15);
+      if (m.classification === 'missed_win') conv = Math.min(conv, 14);
+      else if (m.classification === 'blunder') conv = Math.min(conv, 10);
+      else if (m.classification === 'mistake') conv = Math.min(conv, 35);
       conversionScoreSum += conv;
     }
 
@@ -582,7 +692,7 @@ export function buildPlayerStyleProfile(
       const chessAfter = new Chess(m.fenAfter);
       const givesCheck = chessAfter.inCheck();
       const isAdvanceCapture = Boolean(playedMove?.captured);
-      if (givesCheck) initiativeHits += 1.25;
+      if (givesCheck) initiativeHits += 1.2;
       else if (isAdvanceCapture) initiativeHits += 0.85;
       else if (m.complexity >= 50 && m.winProbLoss <= 3) initiativeHits += 0.7;
       else initiativeHits += 0.3;
@@ -590,28 +700,22 @@ export function buildPlayerStyleProfile(
   }
 
   // 15. Calculation consistency (low std deviation of move accuracy + low blunder spike rate)
-  let consistencyVal: number | null = null;
+  let rawConsistency: number | null = null;
   if (moveAccList.length >= 6) {
     const mean = moveAccList.reduce((a, b) => a + b, 0) / moveAccList.length;
     const variance =
       moveAccList.reduce((sum, x) => sum + (x - mean) * (x - mean), 0) / moveAccList.length;
     const stdDev = Math.sqrt(variance);
     const sharpDrops = playerMoves.filter((m) => m.winProbLoss >= 12).length;
-    const dropPenalty = (sharpDrops / playerMoves.length) * 85;
-    consistencyVal = Math.max(10, Math.min(100, 100 - stdDev * 1.65 - dropPenalty));
+    const dropPenalty = (sharpDrops / playerMoves.length) * 90;
+    rawConsistency = Math.max(8, Math.min(100, 100 - stdDev * 1.65 - dropPenalty));
   }
 
-  let earlyCastlingVal: number | null = null;
+  let earlyCastlingRelVal: number | null = null;
   const earlyCastlingSamples = reachedMiddlegame || castledAtMove !== null ? 1 : 0;
   if (earlyCastlingSamples > 0) {
-    if (castledAtMove !== null) {
-      if (castledAtMove <= 7) earlyCastlingVal = 95;
-      else if (castledAtMove <= 10) earlyCastlingVal = 84;
-      else if (castledAtMove <= 14) earlyCastlingVal = 66;
-      else earlyCastlingVal = 42;
-    } else {
-      earlyCastlingVal = playerMoves.length >= 15 ? 18 : 35;
-    }
+    const effectiveMove = castledAtMove !== null ? castledAtMove : playerMoves.length >= 15 ? 20 : 15;
+    earlyCastlingRelVal = eloRelativeScore(norms.castlingMove, effectiveMove, 5.5);
   }
 
   const makeMetric = (
@@ -632,99 +736,135 @@ export function buildPlayerStyleProfile(
     };
   };
 
+  // All 16 traits calibrated strictly relative to Elo (`referenceElo`): 50 = typical peer at that Elo
   const traits: Record<TraitKey, TraitMetric> = {
     nonObviousTactics: makeMetric(
       'nonObviousTactics',
       sharpTacticOpportunities > 0
-        ? Math.min(100, 28 + (nonObviousHits / sharpTacticOpportunities) * 72)
+        ? eloRelativeScore(nonObviousHits / sharpTacticOpportunities, norms.nonObviousRate, 0.34)
         : null,
       sharpTacticOpportunities
     ),
     tacticalDepth: makeMetric(
       'tacticalDepth',
-      deepTacticSamples > 0 ? deepTacticAccSum / deepTacticSamples : null,
+      deepTacticSamples > 0
+        ? eloRelativeScore(deepTacticAccSum / deepTacticSamples, norms.complexAcc, 22)
+        : null,
       deepTacticSamples
     ),
     sacrificialBoldness: makeMetric(
       'sacrificialBoldness',
-      sacSamples > 0 ? Math.min(100, (sacScoreSum / sacSamples) * 1.15) : null,
+      sacSamples > 0
+        ? eloRelativeScore(sacScoreSum / sacSamples, norms.sacRate, 18)
+        : null,
       sacSamples
     ),
     initiativeDrive: makeMetric(
       'initiativeDrive',
-      initiativeSamples > 0 ? Math.min(100, (initiativeHits / initiativeSamples) * 115) : null,
+      initiativeSamples > 0
+        ? eloRelativeScore(initiativeHits / initiativeSamples, norms.initiativeRate, 0.24)
+        : null,
       initiativeSamples
     ),
     kingAggression: makeMetric(
       'kingAggression',
-      aggressionSamples > 0 ? aggressionScoreSum / aggressionSamples : null,
+      aggressionSamples > 0
+        ? eloRelativeScore(aggressionScoreSum / aggressionSamples, norms.kingAggression, 18)
+        : null,
       aggressionSamples
     ),
     exchangeAppetite: makeMetric(
       'exchangeAppetite',
-      exchangeOpportunities > 0 ? Math.min(100, (exchangesTaken / exchangeOpportunities) * 145) : null,
+      exchangeOpportunities > 0
+        ? eloRelativeScore(exchangesTaken / exchangeOpportunities, norms.exchangeRate, 0.26)
+        : null,
       exchangeOpportunities
     ),
     pawnStructureCare: makeMetric(
       'pawnStructureCare',
-      pawnMovesOrDefectsSamples > 0 ? pawnScoreSum / pawnMovesOrDefectsSamples : null,
+      pawnMovesOrDefectsSamples > 0
+        ? eloRelativeScore(pawnScoreSum / pawnMovesOrDefectsSamples, norms.pawnCare, 20)
+        : null,
       pawnMovesOrDefectsSamples
     ),
     pieceActivity: makeMetric(
       'pieceActivity',
-      activitySamples > 0 ? activitySum / activitySamples : null,
+      activitySamples > 0
+        ? eloRelativeScore(activitySum / activitySamples, norms.activity, 18)
+        : null,
       activitySamples
     ),
     complexityComposure: makeMetric(
       'complexityComposure',
-      complexSamples > 0 ? complexAccSum / complexSamples : null,
+      complexSamples > 0
+        ? eloRelativeScore(complexAccSum / complexSamples, norms.complexAcc, 22)
+        : null,
       complexSamples
     ),
     blunderComplexity: makeMetric(
       'blunderComplexity',
-      errorSamples > 0 ? errorComplexitySum / errorSamples : null,
+      errorSamples > 0
+        ? eloRelativeScore(errorComplexitySum / errorSamples, norms.blunderComplexity, 22)
+        : null,
       errorSamples
     ),
     defensiveResilience: makeMetric(
       'defensiveResilience',
-      defenseSamples > 0 ? defenseAccSum / defenseSamples : null,
+      defenseSamples > 0
+        ? eloRelativeScore(defenseAccSum / defenseSamples, norms.defenseAcc, 24)
+        : null,
       defenseSamples
     ),
     advantageConversion: makeMetric(
       'advantageConversion',
-      conversionSamples > 0 ? conversionScoreSum / conversionSamples : null,
+      conversionSamples > 0
+        ? eloRelativeScore(conversionScoreSum / conversionSamples, norms.conversionAcc, 22)
+        : null,
       conversionSamples
     ),
     calculationConsistency: makeMetric(
       'calculationConsistency',
-      consistencyVal,
+      rawConsistency !== null
+        ? eloRelativeScore(rawConsistency, norms.consistency, 24)
+        : null,
       moveAccList.length
     ),
     openingDiscipline: makeMetric(
       'openingDiscipline',
-      openingSamples > 0 ? openingScoreSum / openingSamples : null,
+      openingSamples > 0
+        ? eloRelativeScore(openingScoreSum / openingSamples, norms.openingAcc, 20)
+        : null,
       openingSamples
     ),
-    earlyCastling: makeMetric('earlyCastling', earlyCastlingVal, earlyCastlingSamples),
+    earlyCastling: makeMetric('earlyCastling', earlyCastlingRelVal, earlyCastlingSamples),
     endgameTechnique: makeMetric(
       'endgameTechnique',
-      endgameSamples > 0 ? endgameAccSum / endgameSamples : null,
+      endgameSamples > 0
+        ? eloRelativeScore(endgameAccSum / endgameSamples, norms.endgameAcc, 22)
+        : null,
       endgameSamples
     ),
   };
 
   const { title, subtitle } = assignStyleTitle(traits, calibratedAccuracy, estimatedElo);
   const styleAccuracyOffset = computeStyleAccuracyOffset(traits);
+  const humanityScore = computeHumanityScore(
+    referenceElo,
+    traits.calculationConsistency?.value,
+    traits.blunderComplexity?.value
+  );
 
   return {
     id: id || `profile-${playerName.toLowerCase().replace(/\s+/g, '-')}`,
     playerName,
     gamesCount: 1,
     updatedAt: Date.now(),
+    pgnElo: pgnElo && Number.isFinite(pgnElo) ? pgnElo : undefined,
     rawAccuracy,
     calibratedAccuracy,
     opponentAccuracyAvg,
     estimatedElo,
+    humanityScore,
     phaseAccuracies,
     styleAccuracyOffset,
     title,
@@ -735,7 +875,7 @@ export function buildPlayerStyleProfile(
 }
 
 /**
- * Ensures older localStorage profiles with 9 traits upgrade seamlessly to all 16 traits + estimatedElo.
+ * Ensures older localStorage profiles with 9 traits upgrade seamlessly to all 16 traits + estimatedElo + humanityScore.
  */
 export function normalizeStyleProfile(profile: PlayerStyleProfile): PlayerStyleProfile {
   const fixedTraits = {} as Record<TraitKey, TraitMetric>;
@@ -756,7 +896,7 @@ export function normalizeStyleProfile(profile: PlayerStyleProfile): PlayerStyleP
   }
   const estimatedElo =
     typeof profile.estimatedElo === 'number' && Number.isFinite(profile.estimatedElo)
-      ? profile.estimatedElo
+      ? Math.max(400, Math.min(2850, profile.estimatedElo))
       : Math.round((800 + (profile.calibratedAccuracy - 60) * 32) / 10) * 10;
 
   const normalizedCounts = emptyMoveCounts();
@@ -764,9 +904,20 @@ export function normalizeStyleProfile(profile: PlayerStyleProfile): PlayerStyleP
     normalizedCounts[cls] = profile.moveCounts?.[cls] ?? 0;
   }
 
+  const refElo = profile.pgnElo ?? estimatedElo;
+  const humanityScore =
+    typeof profile.humanityScore === 'number' && Number.isFinite(profile.humanityScore)
+      ? profile.humanityScore
+      : computeHumanityScore(
+          refElo,
+          fixedTraits.calculationConsistency?.value,
+          fixedTraits.blunderComplexity?.value
+        );
+
   return {
     ...profile,
     estimatedElo: Math.max(400, Math.min(2850, estimatedElo)),
+    humanityScore,
     phaseAccuracies: profile.phaseAccuracies || { opening: null, middlegame: null, endgame: null },
     traits: fixedTraits,
     moveCounts: normalizedCounts,
@@ -827,6 +978,8 @@ export function mergeStyleProfiles(
   const estimatedElo =
     Math.round(((existing.estimatedElo * w1 + incoming.estimatedElo * w2) / totalGames) / 10) * 10;
 
+  const pgnElo = incoming.pgnElo ?? existing.pgnElo;
+
   const mergePhase = (a: number | null, b: number | null): number | null => {
     if (a !== null && b !== null) return Math.round((a * w1 + b * w2) / totalGames);
     return a ?? b ?? null;
@@ -839,16 +992,23 @@ export function mergeStyleProfiles(
 
   const { title, subtitle } = assignStyleTitle(mergedTraits, calibratedAccuracy, estimatedElo);
   const styleAccuracyOffset = computeStyleAccuracyOffset(mergedTraits);
+  const humanityScore = computeHumanityScore(
+    pgnElo ?? estimatedElo,
+    mergedTraits.calculationConsistency?.value,
+    mergedTraits.blunderComplexity?.value
+  );
 
   return {
     id: existing.id,
     playerName: existing.playerName,
     gamesCount: totalGames,
     updatedAt: Date.now(),
+    pgnElo,
     rawAccuracy,
     calibratedAccuracy,
     opponentAccuracyAvg,
     estimatedElo,
+    humanityScore,
     phaseAccuracies,
     styleAccuracyOffset,
     title,

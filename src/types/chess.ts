@@ -129,6 +129,8 @@ export interface PlayerStyleProfile {
   playerName: string;
   gamesCount: number;
   updatedAt: number;
+  /** Official or PGN rating if present in game headers */
+  pgnElo?: number;
   /** Raw accuracy 0..100 */
   rawAccuracy: number;
   /** Calibrated accuracy factoring opponent blunders and position sharpness */
@@ -137,6 +139,8 @@ export interface PlayerStyleProfile {
   opponentAccuracyAvg: number;
   /** Estimated game performance Elo based on precision, complexity, and blunders */
   estimatedElo: number;
+  /** 0..100 score reflecting human fallibility (higher at lower Elo / volatile play) */
+  humanityScore?: number;
   /** Phase-by-phase accuracy breakdown (Chessis style) */
   phaseAccuracies: PhaseAccuracies;
   /** Estimated accuracy drop from enforcing stylistic habits (compensated by bots) */
@@ -158,6 +162,14 @@ export interface BotConfig {
   whiteTargetAccuracy: number;
   blackTargetAccuracy: number;
   compensateStylePenalty: boolean;
+  /** Anchor strength ceiling to PGN Elo + profile and soften long mate nets */
+  usePgnEloCap: boolean;
+  /** Blend 70% current game up to takeover ply + 30% saved profile */
+  useDynamicContextBlend: boolean;
+  /** Relax attention / widen error budget at huge winning advantage */
+  enableOverconfidence: boolean;
+  /** Penalize quiet opposite-wing prophylactic moves outside local battle zone */
+  enableTunnelVision: boolean;
   /** Use selected online database's most frequent move while games remain */
   useOpeningBookFromDb: boolean;
   bookMoveMode: 'most_popular' | 'weighted_top3';

@@ -41,8 +41,14 @@ const ProfileCard: React.FC<{
             {sideLabel}
             <span className="mx-1.5">·</span>
             <span>{profile.playerName}</span>
+            {profile.pgnElo && (
+              <>
+                <span className="mx-1.5">·</span>
+                <span className="font-mono-num">PGN {profile.pgnElo} Elo</span>
+              </>
+            )}
             <span className="mx-1.5">·</span>
-            <span className="font-mono-num">Партий в профиле: {profile.gamesCount}</span>
+            <span className="font-mono-num">Партий: {profile.gamesCount}</span>
           </div>
           <h3 className="text-xl font-bold text-[var(--text-primary)]">{profile.title}</h3>
           <p className="text-xs text-[var(--text-secondary)] max-w-xl leading-relaxed">
@@ -52,9 +58,12 @@ const ProfileCard: React.FC<{
 
         <div className="flex items-center gap-6 shrink-0">
           <div className="text-right">
-            <div className="text-[11px] text-[var(--text-muted)]">Оцен. рейтинг партии</div>
+            <div className="text-[11px] text-[var(--text-muted)]">Оцен. сила · Человечность</div>
             <div className="text-2xl font-bold font-mono-num text-[var(--text-primary)]">
-              ~{profile.estimatedElo}
+              ~{profile.estimatedElo}{' '}
+              <span className="text-sm font-medium text-[var(--text-muted)]">
+                · {profile.humanityScore ?? 50}% чел.
+              </span>
             </div>
             <div className="text-[11px] text-[var(--text-muted)] font-mono-num">
               Деб: {profile.phaseAccuracies?.opening ?? '—'}% · Мит: {profile.phaseAccuracies?.middlegame ?? '—'}% · Энд: {profile.phaseAccuracies?.endgame ?? '—'}%
@@ -136,9 +145,11 @@ const ProfileCard: React.FC<{
       {expanded && (
         <div className="pt-3 border-t border-[var(--border-hairline)] space-y-5">
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--text-muted)]">
-            <span>Детальные характеристики поведения за доской ({ALL_TRAIT_KEYS.length} параметров)</span>
+            <span>
+              Все {ALL_TRAIT_KEYS.length} характеристик откалиброваны относительно силы (~{profile.pgnElo ?? profile.estimatedElo} Elo · 50 = норма лиги)
+            </span>
             <span className="font-mono-num">
-              Компенсация точности для бота: +{profile.styleAccuracyOffset}%
+              Компенсация стиля: +{profile.styleAccuracyOffset}%
             </span>
           </div>
 

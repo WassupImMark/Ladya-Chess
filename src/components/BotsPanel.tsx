@@ -3,6 +3,7 @@ import { Bot, Play, Square, BookOpen, Sliders } from 'lucide-react';
 import {
   BotConfig,
   DatabaseQueryConfig,
+  EvaluatedMove,
   PlayerStyleProfile,
   TraitKey,
 } from '../types/chess';
@@ -15,6 +16,9 @@ interface BotsPanelProps {
   profiles: PlayerStyleProfile[];
   currentWhiteProfile: PlayerStyleProfile | null;
   currentBlackProfile: PlayerStyleProfile | null;
+  pgnWhiteElo?: number;
+  pgnBlackElo?: number;
+  evaluatedMovesBeforeTakeover: EvaluatedMove[];
   dbConfig: DatabaseQueryConfig;
   isBotThinking: boolean;
   bookStatusMessage: string | null;
@@ -32,6 +36,7 @@ const SLIDER_TRAITS: TraitKey[] = [
   'openingDiscipline',
   'pieceActivity',
   'nonObviousTactics',
+  'tacticalDepth',
   'sacrificialBoldness',
   'initiativeDrive',
   'kingAggression',
@@ -49,6 +54,9 @@ export const BotsPanel: React.FC<BotsPanelProps> = ({
   profiles,
   currentWhiteProfile,
   currentBlackProfile,
+  pgnWhiteElo,
+  pgnBlackElo,
+  evaluatedMovesBeforeTakeover,
   dbConfig,
   isBotThinking,
   bookStatusMessage,
@@ -58,23 +66,38 @@ export const BotsPanel: React.FC<BotsPanelProps> = ({
   onTriggerBotMoveNow,
   onStopBots,
 }) => {
-  // Combine current game profiles with saved cumulative profiles
   const allAvailableProfiles: PlayerStyleProfile[] = [
-    ...(currentWhiteProfile ? [{ ...currentWhiteProfile, id: '__curr_white__', playerName: `${currentWhiteProfile.playerName} (Белые из партии)` }] : []),
-    ...(currentBlackProfile ? [{ ...currentBlackProfile, id: '__curr_black__', playerName: `${currentBlackProfile.playerName} (Чёрные из партии)` }] : []),
+    ...(currentWhiteProfile
+      ? [
+          {
+            ...currentWhiteProfile,
+            id: '__curr_white__',
+            playerName: `${currentWhiteProfile.playerName} (Белые из партии)`,
+          },
+        ]
+      : []),
+    ...(currentBlackProfile
+      ? [
+          {
+            ...currentBlackProfile,
+            id: '__curr_black__',
+            playerName: `${currentBlackProfile.playerName} (Чёрные из партии)`,
+          },
+        ]
+      : []),
     ...profiles,
   ];
 
-  const whiteResolved = resolveBotTraits(botConfig, 'w', allAvailableProfiles);
-  const blackResolved = resolveBotTraits(botConfig, 'b', allAvailableProfiles);
-
-  const whiteEffective = botConfig.compensateStylePenalty
-    ? Math.min(99, Number((whiteResolved.baseAccuracy + whiteResolved.styleOffset).toFixed(1)))
-    : whiteResolved.baseAccuracy;
-
-  const blackEffective = botConfig.compensateStylePenalty
-    ? Math.min(99, Number((blackResolved.baseAccuracy + blackResolved.styleOffset).toFixed(1)))
-    : blackResolved.baseAccuracy;
+  const whiteResolved = resolveBotTraits(botConfig, 'w', allAvailableProfiles, {
+    pgnElo: pgnWhiteElo,
+    opponentPgnElo: pgnBlackElo,
+    evaluatedMovesBeforeTakeover,
+  });
+  const blackResolved = resolveBotTraits(botConfig, 'b', allAvailableProfiles, {
+    pgnElo: pgnBlackElo,
+    opponentPgnElo: pgnWhiteElo,
+    evaluatedMovesBeforeTakeover,
+  });
 
   const updateCustomTrait = (side: 'w' | 'b', key: TraitKey, val: number) => {
     if (side === 'w') {
@@ -100,14 +123,14 @@ export const BotsPanel: React.FC<BotsPanelProps> = ({
           <div>
             <h3 className="text-sm font-bold">Доигрывание позиции адаптивными ботами</h3>
             <p className="text-[11px] text-[var(--text-muted)]">
-              Боты воспроизводят стиль игроков партии и искусственно повышают целевую точность для компенсации стилизационного штрафа.
+              Вероятностный выбор линий Multi-PV по температуре Elo с потолком рейтинга PGN, мягким распознаванием мата и имитацией человеческих промахов.
             </p>
           </div>
           <div className="flex items-center gap-2">
             {botConfig.enabledWhite || botConfig.enabledBlack ? (
               <button
                 onClick={onStopBots}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-red-500/40 bg-red-500/15 text-red-300 text-xs font-semibold"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-red-500/40 bg-red-500/15 text-red-300 text-xs font-semibold whitespace-nowrap shrink-0"
               >
                 <Square className="w-3.5 h-3.5" />
                 Остановить ботов
@@ -116,7 +139,7 @@ export const BotsPanel: React.FC<BotsPanelProps> = ({
             <button
               onClick={onTriggerBotMoveNow}
               disabled={isBotThinking || isGameOver}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] text-white text-xs font-semibold disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] text-white text-xs font-semibold disabled:opacity-50 whitespace-nowrap shrink-0"
             >
               <Play className="w-3.5 h-3.5" />
               {isBotThinking ? 'Бот думает...' : `Сделать ход за ${turn === 'w' ? 'Белых' : 'Чёрных'}`}
@@ -124,7 +147,7 @@ export const BotsPanel: React.FC<BotsPanelProps> = ({
           </div>
         </div>
 
-        {/* Mode Toggles */}
+        {/* Side & Engine Toggles */}
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-2 border-t border-[var(--border-hairline)]">
           <label className="flex items-center justify-between p-2.5 rounded-md bg-[var(--bg-surface-alt)] border border-[var(--border-hairline)] cursor-pointer text-xs">
             <span className="font-medium">Бот играет за Белых</span>
@@ -145,7 +168,53 @@ export const BotsPanel: React.FC<BotsPanelProps> = ({
             />
           </label>
           <label className="flex items-center justify-between p-2.5 rounded-md bg-[var(--bg-surface-alt)] border border-[var(--border-hairline)] cursor-pointer text-xs">
-            <span className="font-medium">Компенсировать точность</span>
+            <span className="font-medium">Потолок Elo и мягкий мат</span>
+            <input
+              type="checkbox"
+              checked={botConfig.usePgnEloCap}
+              onChange={(e) => onChangeBotConfig({ ...botConfig, usePgnEloCap: e.target.checked })}
+              className="accent-[var(--accent-primary)] w-4 h-4"
+            />
+          </label>
+        </div>
+
+        {/* Human Simulation Toggles */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
+          <label className="flex items-center justify-between p-2.5 rounded-md bg-[var(--bg-surface-alt)] border border-[var(--border-hairline)] cursor-pointer text-xs">
+            <span className="font-medium">Контекст 70/30</span>
+            <input
+              type="checkbox"
+              checked={botConfig.useDynamicContextBlend}
+              onChange={(e) =>
+                onChangeBotConfig({ ...botConfig, useDynamicContextBlend: e.target.checked })
+              }
+              className="accent-[var(--accent-primary)] w-4 h-4"
+            />
+          </label>
+          <label className="flex items-center justify-between p-2.5 rounded-md bg-[var(--bg-surface-alt)] border border-[var(--border-hairline)] cursor-pointer text-xs">
+            <span className="font-medium">Растерянность при перевесе</span>
+            <input
+              type="checkbox"
+              checked={botConfig.enableOverconfidence}
+              onChange={(e) =>
+                onChangeBotConfig({ ...botConfig, enableOverconfidence: e.target.checked })
+              }
+              className="accent-[var(--accent-primary)] w-4 h-4"
+            />
+          </label>
+          <label className="flex items-center justify-between p-2.5 rounded-md bg-[var(--bg-surface-alt)] border border-[var(--border-hairline)] cursor-pointer text-xs">
+            <span className="font-medium">Туннельное зрение</span>
+            <input
+              type="checkbox"
+              checked={botConfig.enableTunnelVision}
+              onChange={(e) =>
+                onChangeBotConfig({ ...botConfig, enableTunnelVision: e.target.checked })
+              }
+              className="accent-[var(--accent-primary)] w-4 h-4"
+            />
+          </label>
+          <label className="flex items-center justify-between p-2.5 rounded-md bg-[var(--bg-surface-alt)] border border-[var(--border-hairline)] cursor-pointer text-xs">
+            <span className="font-medium">Компенсация (≥1450 Elo)</span>
             <input
               type="checkbox"
               checked={botConfig.compensateStylePenalty}
@@ -207,7 +276,6 @@ export const BotsPanel: React.FC<BotsPanelProps> = ({
               profileId: botConfig.whiteProfileId,
               targetAccuracy: botConfig.whiteTargetAccuracy,
               resolved: whiteResolved,
-              effective: whiteEffective,
               customTraits: botConfig.customWhiteTraits,
             },
             {
@@ -216,112 +284,121 @@ export const BotsPanel: React.FC<BotsPanelProps> = ({
               profileId: botConfig.blackProfileId,
               targetAccuracy: botConfig.blackTargetAccuracy,
               resolved: blackResolved,
-              effective: blackEffective,
               customTraits: botConfig.customBlackTraits,
             },
           ] as const
-        ).map((panel) => (
-          <div
-            key={panel.side}
-            className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-4 space-y-3"
-          >
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <Bot className="w-4 h-4 text-[var(--accent-primary)]" />
-                <span className="text-sm font-bold">{panel.title}</span>
-              </div>
-              <span className="text-[11px] font-mono-num text-[var(--text-muted)]">
-                Эфф. точность: {panel.effective}%
-                {botConfig.compensateStylePenalty ? ` (+${panel.resolved.styleOffset}%)` : ''}
-              </span>
-            </div>
-
-            <div>
-              <label className="block text-[11px] text-[var(--text-muted)] mb-1">
-                Источник характеристик
-              </label>
-              <select
-                value={panel.profileId}
-                onChange={(e) => {
-                  const val = e.target.value;
-                  const found = allAvailableProfiles.find((p) => p.id === val);
-                  if (panel.side === 'w') {
-                    onChangeBotConfig({
-                      ...botConfig,
-                      whiteProfileId: val,
-                      whiteTargetAccuracy: found ? Math.round(found.calibratedAccuracy) : panel.targetAccuracy,
-                    });
-                  } else {
-                    onChangeBotConfig({
-                      ...botConfig,
-                      blackProfileId: val,
-                      blackTargetAccuracy: found ? Math.round(found.calibratedAccuracy) : panel.targetAccuracy,
-                    });
-                  }
-                }}
-                className="w-full px-2.5 py-1.5 rounded border border-[var(--border-strong)] bg-[var(--bg-canvas)] text-xs"
-              >
-                <option value="custom">Ручная настройка характеристик</option>
-                {allAvailableProfiles.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.playerName} · ~{p.estimatedElo ?? 1200} Elo · {p.calibratedAccuracy}% · {p.title}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div>
-              <div className="flex items-center justify-between text-[11px] mb-1">
-                <span className="text-[var(--text-muted)]">Базовая точность</span>
-                <span className="font-mono-num font-semibold">{panel.targetAccuracy}%</span>
-              </div>
-              <input
-                type="range"
-                min={45}
-                max={98}
-                value={panel.targetAccuracy}
-                onChange={(e) => {
-                  const v = Number(e.target.value);
-                  onChangeBotConfig(
-                    panel.side === 'w'
-                      ? { ...botConfig, whiteTargetAccuracy: v }
-                      : { ...botConfig, blackTargetAccuracy: v }
-                  );
-                }}
-                className="w-full accent-[var(--accent-primary)]"
-              />
-            </div>
-
-            <div className="pt-2 border-t border-[var(--border-hairline)] space-y-2">
-              <div className="flex items-center gap-1.5 text-[11px] font-semibold text-[var(--text-secondary)]">
-                <Sliders className="w-3.5 h-3.5" />
-                Характер игры (ползунки переводят профиль в ручной режим)
-              </div>
-              {SLIDER_TRAITS.map((tk) => {
-                const val =
-                  panel.profileId === 'custom' ? panel.customTraits[tk] : panel.resolved.traits[tk];
-                return (
-                  <div key={tk} className="space-y-0.5">
-                    <div className="flex items-center justify-between text-[11px]">
-                      <span className="text-[var(--text-secondary)]">
-                        {TRAIT_DEFINITIONS[tk].label}
-                      </span>
-                      <span className="font-mono-num text-[var(--text-muted)]">{val}</span>
-                    </div>
-                    <input
-                      type="range"
-                      min={0}
-                      max={100}
-                      value={val}
-                      onChange={(e) => updateCustomTrait(panel.side, tk, Number(e.target.value))}
-                      className="w-full h-1.5 accent-[var(--accent-primary)]"
-                    />
+        ).map((panel) => {
+          const currPct = Math.round(panel.resolved.currContextWeight * 100);
+          return (
+            <div
+              key={panel.side}
+              className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-4 space-y-3"
+            >
+              <div className="space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Bot className="w-4 h-4 text-[var(--accent-primary)]" />
+                    <span className="text-sm font-bold">{panel.title}</span>
                   </div>
-                );
-              })}
+                  <span className="text-[11px] font-mono-num text-[var(--accent-primary)] font-semibold">
+                    ~{panel.resolved.effectiveElo} Elo · {panel.resolved.effectiveTargetAccuracy}%
+                  </span>
+                </div>
+                <div className="text-[11px] font-mono-num text-[var(--text-muted)]">
+                  Человечность {panel.resolved.humanityScore}%
+                  {panel.resolved.pgnEloUsed ? ` · PGN ${panel.resolved.pgnEloUsed}` : ''}
+                  {currPct > 0 ? ` · Контекст ${currPct}/${100 - currPct}` : ''}
+                  {panel.resolved.styleOffset > 0 ? ` · +${panel.resolved.styleOffset}%` : ''}
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-[11px] text-[var(--text-muted)] mb-1">
+                  Источник характеристик
+                </label>
+                <select
+                  value={panel.profileId}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    const found = allAvailableProfiles.find((p) => p.id === val);
+                    if (panel.side === 'w') {
+                      onChangeBotConfig({
+                        ...botConfig,
+                        whiteProfileId: val,
+                        whiteTargetAccuracy: found ? Math.round(found.calibratedAccuracy) : panel.targetAccuracy,
+                      });
+                    } else {
+                      onChangeBotConfig({
+                        ...botConfig,
+                        blackProfileId: val,
+                        blackTargetAccuracy: found ? Math.round(found.calibratedAccuracy) : panel.targetAccuracy,
+                      });
+                    }
+                  }}
+                  className="w-full px-2.5 py-1.5 rounded border border-[var(--border-strong)] bg-[var(--bg-canvas)] text-xs"
+                >
+                  <option value="custom">Ручная настройка характеристик</option>
+                  {allAvailableProfiles.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.playerName} · ~{p.estimatedElo ?? 1200} Elo · {p.calibratedAccuracy}% · {p.title}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between text-[11px] mb-1">
+                  <span className="text-[var(--text-muted)]">Целевая точность (если без PGN-потолка)</span>
+                  <span className="font-mono-num font-semibold">{panel.targetAccuracy}%</span>
+                </div>
+                <input
+                  type="range"
+                  min={42}
+                  max={98}
+                  value={panel.targetAccuracy}
+                  onChange={(e) => {
+                    const v = Number(e.target.value);
+                    onChangeBotConfig(
+                      panel.side === 'w'
+                        ? { ...botConfig, whiteTargetAccuracy: v }
+                        : { ...botConfig, blackTargetAccuracy: v }
+                    );
+                  }}
+                  className="w-full accent-[var(--accent-primary)]"
+                />
+              </div>
+
+              <div className="pt-2 border-t border-[var(--border-hairline)] space-y-2">
+                <div className="flex items-center gap-1.5 text-[11px] font-semibold text-[var(--text-secondary)]">
+                  <Sliders className="w-3.5 h-3.5" />
+                  16 черт стиля (относительно ~{panel.resolved.effectiveElo} Elo)
+                </div>
+                {SLIDER_TRAITS.map((tk) => {
+                  const val =
+                    panel.profileId === 'custom' ? panel.customTraits[tk] : panel.resolved.traits[tk];
+                  return (
+                    <div key={tk} className="space-y-0.5">
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className="text-[var(--text-secondary)]">
+                          {TRAIT_DEFINITIONS[tk].label}
+                        </span>
+                        <span className="font-mono-num text-[var(--text-muted)]">{val}</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0}
+                        max={100}
+                        value={val}
+                        onChange={(e) => updateCustomTrait(panel.side, tk, Number(e.target.value))}
+                        className="w-full h-1.5 accent-[var(--accent-primary)]"
+                      />
+                    </div>
+                  );
+                })}
+              </div>
             </div>
-          </div>
-        ))}
+          );
+        })}
       </div>
 
       {/* Decision Log */}

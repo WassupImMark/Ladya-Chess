@@ -206,7 +206,7 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
             const sq = `${file}${rank}`;
             const fileNum = FILES.indexOf(file);
             const rankNum = parseInt(rank, 10);
-            const isLight = (fileNum + rankNum) % 2 === 1;
+            const isLight = (fileNum + rankNum) % 2 === 0;
 
             const piece = chess.get(sq as Square);
             const isSelected = selectedSquare === sq;

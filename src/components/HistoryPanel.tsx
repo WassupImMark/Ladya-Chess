@@ -85,12 +85,12 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
       const whiteProfile =
         g.whiteProfile ??
         (g.evaluatedMoves.length > 0
-          ? buildPlayerStyleProfile(g.whiteName, g.evaluatedMoves, 'w')
+          ? buildPlayerStyleProfile(g.whiteName, g.evaluatedMoves, 'w', undefined, g.whiteElo, g.blackElo)
           : undefined);
       const blackProfile =
         g.blackProfile ??
         (g.evaluatedMoves.length > 0
-          ? buildPlayerStyleProfile(g.blackName, g.evaluatedMoves, 'b')
+          ? buildPlayerStyleProfile(g.blackName, g.evaluatedMoves, 'b', undefined, g.blackElo, g.whiteElo)
           : undefined);
 
       const whiteCounts = computeClassCounts(g.evaluatedMoves, 'w');

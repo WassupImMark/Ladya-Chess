@@ -3,13 +3,21 @@ import {
   BotConfig,
   DatabaseQueryConfig,
   EngineLine,
+  EvaluatedMove,
   PlayerStyleProfile,
   TraitKey,
 } from '../types/chess';
 import {
+  baselineEloFromAccuracy,
   computePositionComplexity,
+  expectedAccuracyForElo,
   getMoverWinProb,
 } from '../utils/classifications';
+import {
+  buildPlayerStyleProfile,
+  computeHumanityScore,
+  getEloBaselineTraits,
+} from '../utils/styleEngine';
 import { queryOpeningExplorer } from './databaseApi';
 import { stockfishService } from './stockfishService';
 
@@ -22,6 +30,24 @@ export interface BotMoveDecision {
   openingName?: string;
   explanation: string;
   effectiveTargetAccuracy: number;
+  effectiveElo: number;
+  humanityScore: number;
+}
+
+export interface ResolvedBotContext {
+  traits: Record<TraitKey, number>;
+  baseAccuracy: number;
+  effectiveTargetAccuracy: number;
+  styleOffset: number;
+  effectiveElo: number;
+  humanityScore: number;
+  currContextWeight: number;
+  pgnEloUsed?: number;
+  label: string;
+}
+
+function clamp(v: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, v));
 }
 
 function getEnemyKingSquare(fen: string, moverColor: 'w' | 'b'): { file: number; rank: number } | null {
@@ -32,6 +58,20 @@ function getEnemyKingSquare(fen: string, moverColor: 'w' | 'b'): { file: number;
     for (let c = 0; c < 8; c++) {
       const cell = board[r][c];
       if (cell && cell.type === 'k' && cell.color === enemy) {
+        return { file: c, rank: 7 - r };
+      }
+    }
+  }
+  return null;
+}
+
+function getFriendlyKingSquare(fen: string, color: 'w' | 'b'): { file: number; rank: number } | null {
+  const chess = new Chess(fen);
+  const board = chess.board();
+  for (let r = 0; r < 8; r++) {
+    for (let c = 0; c < 8; c++) {
+      const cell = board[r][c];
+      if (cell && cell.type === 'k' && cell.color === color) {
         return { file: c, rank: 7 - r };
       }
     }
@@ -65,18 +105,135 @@ function fenPositionKey(fen: string): string {
   return fen.split(' ').slice(0, 4).join(' ');
 }
 
-function getFriendlyKingSquare(fen: string, color: 'w' | 'b'): { file: number; rank: number } | null {
-  const chess = new Chess(fen);
-  const board = chess.board();
-  for (let r = 0; r < 8; r++) {
-    for (let c = 0; c < 8; c++) {
-      const cell = board[r][c];
-      if (cell && cell.type === 'k' && cell.color === color) {
-        return { file: c, rank: 7 - r };
-      }
+function sqCoords(sq: string): { file: number; rank: number } {
+  return {
+    file: sq.charCodeAt(0) - 97,
+    rank: parseInt(sq[1], 10) - 1,
+  };
+}
+
+function maxSpotMateDepthForElo(elo: number): number {
+  if (elo < 700) return 2;
+  if (elo < 1050) return 3;
+  if (elo < 1450) return 4;
+  if (elo < 1900) return 6;
+  return 99;
+}
+
+export function resolveBotTraits(
+  botConfig: BotConfig,
+  side: 'w' | 'b',
+  profiles: PlayerStyleProfile[],
+  options?: {
+    pgnElo?: number;
+    opponentPgnElo?: number;
+    evaluatedMovesBeforeTakeover?: EvaluatedMove[];
+  }
+): ResolvedBotContext {
+  const profileId = side === 'w' ? botConfig.whiteProfileId : botConfig.blackProfileId;
+  const manualTraits = side === 'w' ? botConfig.customWhiteTraits : botConfig.customBlackTraits;
+  const targetAcc = side === 'w' ? botConfig.whiteTargetAccuracy : botConfig.blackTargetAccuracy;
+
+  const found = profileId !== 'custom' ? profiles.find((p) => p.id === profileId) : undefined;
+  const pgnElo = options?.pgnElo ?? found?.pgnElo;
+
+  // Dynamic 70% current game up to takeover ply + 30% saved profile
+  const priorMoves = options?.evaluatedMovesBeforeTakeover ?? [];
+  const playerPriorMoves = priorMoves.filter((m) => m.color === side);
+  const useBlend = Boolean(botConfig.useDynamicContextBlend) && playerPriorMoves.length >= 3;
+  const currContextWeight = useBlend ? clamp(0.7 * (playerPriorMoves.length / 10), 0, 0.7) : 0;
+  const savedWeight = 1 - currContextWeight;
+
+  const liveSubProfile = useBlend
+    ? buildPlayerStyleProfile(
+        found?.playerName || (side === 'w' ? 'Белые в партии' : 'Чёрные в партии'),
+        priorMoves,
+        side,
+        undefined,
+        pgnElo,
+        options?.opponentPgnElo
+      )
+    : null;
+
+  // Determine Elo anchor
+  const manualElo = baselineEloFromAccuracy(targetAcc);
+  const savedPerfElo = found ? found.estimatedElo : manualElo;
+  const blendedPerfElo = liveSubProfile
+    ? liveSubProfile.estimatedElo * currContextWeight + savedPerfElo * savedWeight
+    : savedPerfElo;
+
+  let effectiveElo = blendedPerfElo;
+  if (botConfig.usePgnEloCap && pgnElo && Number.isFinite(pgnElo) && pgnElo >= 300) {
+    const anchored = pgnElo * 0.8 + blendedPerfElo * 0.2;
+    effectiveElo = clamp(anchored, pgnElo - 150, pgnElo + 170);
+  } else if (profileId === 'custom' && !useBlend) {
+    effectiveElo = manualElo;
+  }
+  effectiveElo = Math.round(clamp(effectiveElo, 400, 2850) / 10) * 10;
+
+  // Missing traits (0/3 samples) inherit Elo-calibrated baseline rather than flat 50 / GM defaults
+  const eloBaseline = getEloBaselineTraits(effectiveElo);
+  const resolvedTraits = { ...eloBaseline } as Record<TraitKey, number>;
+
+  for (const k of Object.keys(eloBaseline) as TraitKey[]) {
+    const baseTraitVal = found
+      ? found.traits[k]?.value ?? eloBaseline[k]
+      : manualTraits[k] ?? eloBaseline[k];
+    const liveTraitVal = liveSubProfile?.traits[k]?.value ?? null;
+
+    if (liveTraitVal !== null && currContextWeight > 0) {
+      resolvedTraits[k] = Math.round(liveTraitVal * currContextWeight + baseTraitVal * savedWeight);
+    } else {
+      resolvedTraits[k] = baseTraitVal;
     }
   }
-  return null;
+
+  let baseAccuracy = found ? found.calibratedAccuracy : targetAcc;
+  if (liveSubProfile && currContextWeight > 0) {
+    baseAccuracy = Number(
+      (liveSubProfile.calibratedAccuracy * currContextWeight + baseAccuracy * savedWeight).toFixed(1)
+    );
+  }
+  if (botConfig.usePgnEloCap) {
+    const eloCapAcc = expectedAccuracyForElo(effectiveElo);
+    baseAccuracy = Number(Math.min(baseAccuracy, eloCapAcc + 3.5).toFixed(1));
+  }
+
+  let styleOffset = found ? found.styleAccuracyOffset : 2.5;
+  if (!found) {
+    let energy = 0;
+    for (const k of Object.keys(resolvedTraits) as TraitKey[]) {
+      energy += Math.abs(resolvedTraits[k] - 50) * 0.035;
+    }
+    styleOffset = Number(Math.min(8, 2 + energy).toFixed(1));
+  }
+
+  // Disable artificial precision boost for low-Elo players (<1450 Elo) so 600 Elo doesn't jump to 1400+
+  const compensationFactor = botConfig.usePgnEloCap
+    ? clamp((effectiveElo - 1450) / 650, 0, 1)
+    : 1;
+  const appliedOffset = botConfig.compensateStylePenalty
+    ? Number((styleOffset * compensationFactor).toFixed(1))
+    : 0;
+  const effectiveTargetAccuracy = Math.min(99, Number((baseAccuracy + appliedOffset).toFixed(1)));
+
+  const humanityScore = computeHumanityScore(
+    effectiveElo,
+    resolvedTraits.calculationConsistency,
+    resolvedTraits.blunderComplexity
+  );
+
+  return {
+    traits: resolvedTraits,
+    baseAccuracy,
+    effectiveTargetAccuracy,
+    styleOffset: appliedOffset,
+    effectiveElo,
+    humanityScore,
+    currContextWeight,
+    pgnEloUsed: pgnElo,
+    label: found ? found.playerName : 'Пользовательский профиль',
+  };
 }
 
 function scoreCandidateStyleAlignment(
@@ -88,6 +245,11 @@ function scoreCandidateStyleAlignment(
     approxPieces: number;
     bestWin: number;
     bestHasForcedMate: boolean;
+    maxSpotMateDepth: number;
+    effectiveElo: number;
+    humanityScore: number;
+    enableTunnelVision: boolean;
+    lastMove?: { from: string; to: string } | null;
   }
 ): { bonus: number; tags: string[]; fenAfter: string } {
   const uci = line.pvUci[0];
@@ -107,41 +269,40 @@ function scoreCandidateStyleAlignment(
   const isEndgame = context.approxPieces <= 12;
   const isWinning = context.bestWin >= 74;
   const moverMate = line.mate !== null ? (color === 'w' ? line.mate : -line.mate) : null;
+  const givesCheck = chess.inCheck();
 
-  // Priority 1: Forced mate conversion — always take the shortest mate without pointless style detours
+  // Priority 1: Elo-gated forced mate recognition (spot #1-#2 reliably, ignore deep #8-#15 nets at 600 Elo)
   if (context.bestHasForcedMate) {
-    if (moverMate !== null && moverMate > 0) {
-      bonus += 14 - Math.min(11, moverMate * 0.75);
+    if (moverMate !== null && moverMate > 0 && moverMate <= context.maxSpotMateDepth) {
+      bonus += 13 - Math.min(10, moverMate * 1.1);
       tags.push(`мат в ${moverMate}`);
-    } else {
-      bonus -= 12;
+      return { bonus, tags, fenAfter };
+    } else if (moverMate !== null && moverMate > 0 && context.effectiveElo >= 1350) {
+      // Mid-high players still lean toward mate lines gently
+      bonus += 3.0;
+    } else if ((moverMate === null || moverMate <= 0) && context.maxSpotMateDepth >= 10) {
+      bonus -= 9;
     }
-    return { bonus, tags, fenAfter };
   }
 
-  // Priority 2: Winning endgame discipline — avoid empty spite checks, advance pawns, bring King, restrict enemy King
+  // Priority 2: Winning endgame discipline (only tight at >= 1500 Elo; still discourage empty spite checks)
+  const endgameDisciplineScale = clamp((context.effectiveElo - 550) / 1450, 0.25, 1);
   if (isEndgame && isWinning) {
-    const givesCheck = chess.inCheck();
     if (givesCheck && !moved.captured) {
-      // Discourage aimless checking in won endgames when quiet squeezing/mate prep exists
-      bonus -= 1.8;
+      bonus -= 1.6;
     }
     if (moved.promotion) {
-      bonus += 5.0;
+      bonus += 4.5 * endgameDisciplineScale;
       tags.push('превращение');
     } else if (moved.piece === 'p') {
       const targetRank = parseInt(to[1], 10);
       const advancement = color === 'w' ? targetRank : 9 - targetRank;
-      if (advancement >= 6) {
-        bonus += 3.0;
-        tags.push('проходная');
-      } else {
-        bonus += 1.5;
-      }
+      bonus += (advancement >= 6 ? 2.4 : 1.1) * endgameDisciplineScale;
+      if (advancement >= 6) tags.push('проходная');
     }
 
     const enemyKing = getEnemyKingSquare(fenBefore, color);
-    if (moved.piece === 'k' && enemyKing) {
+    if (moved.piece === 'k' && enemyKing && context.effectiveElo >= 1050) {
       const beforeKing = getFriendlyKingSquare(fenBefore, color);
       if (beforeKing) {
         const tx = to.charCodeAt(0) - 97;
@@ -149,43 +310,82 @@ function scoreCandidateStyleAlignment(
         const dBefore = Math.hypot(beforeKing.file - enemyKing.file, beforeKing.rank - enemyKing.rank);
         const dAfter = Math.hypot(tx - enemyKing.file, ty - enemyKing.rank);
         if (dAfter < dBefore) {
-          bonus += 2.2;
+          bonus += 1.8 * endgameDisciplineScale;
           tags.push('сближение короля');
         }
       }
     }
 
-    if ((moved.piece === 'q' || moved.piece === 'r') && !givesCheck) {
+    if ((moved.piece === 'q' || moved.piece === 'r') && !givesCheck && context.effectiveElo >= 1300) {
       const enemyReplies = chess.moves().length;
       if (enemyReplies <= 4) {
-        bonus += 2.6;
+        bonus += 2.2 * endgameDisciplineScale;
         tags.push('ограничение короля');
-      } else if (enemyReplies <= 7) {
-        bonus += 1.2;
       }
     }
   }
 
-  const checkAggressionScale = isEndgame && isWinning ? 0 : context.bestWin >= 74 ? 0.25 : 1;
+  // Tunnel Vision factor: penalize quiet opposite-wing prophylactic moves (e.g. h6/b6) at low/mid Elo
+  const enemyKing = getEnemyKingSquare(fenBefore, color);
+  if (context.enableTunnelVision && context.effectiveElo < 1750) {
+    const humanScale = clamp(context.humanityScore / 100, 0, 1);
+    const toXY = sqCoords(to);
+    const fromXY = sqCoords(from);
+    const isQuiet =
+      !moved.captured &&
+      !givesCheck &&
+      !moved.promotion &&
+      !moved.flags.includes('k') &&
+      !moved.flags.includes('q');
+
+    let minDistToHotspot = 99;
+    if (context.lastMove?.to) {
+      const lmXY = sqCoords(context.lastMove.to);
+      minDistToHotspot = Math.min(
+        minDistToHotspot,
+        Math.hypot(toXY.file - lmXY.file, toXY.rank - lmXY.rank),
+        Math.hypot(fromXY.file - lmXY.file, fromXY.rank - lmXY.rank)
+      );
+    }
+    if (enemyKing) {
+      minDistToHotspot = Math.min(
+        minDistToHotspot,
+        Math.hypot(toXY.file - enemyKing.file, toXY.rank - enemyKing.rank)
+      );
+    }
+
+    if (isQuiet) {
+      const isEdgePawnPush = moved.piece === 'p' && (to[0] === 'a' || to[0] === 'h' || to[0] === 'b' || to[0] === 'g');
+      if (minDistToHotspot >= 3.8 && (isEdgePawnPush || minDistToHotspot >= 4.4)) {
+        bonus -= humanScale * (isEdgePawnPush ? 5.2 : 3.4);
+      }
+    } else if (moved.captured || givesCheck || minDistToHotspot <= 2.2) {
+      // Intuitive local battle focus
+      bonus += humanScale * 1.9;
+      if (minDistToHotspot <= 2.2 && !tags.includes('локальный фокус')) {
+        tags.push('локальный фокус');
+      }
+    }
+  }
+
+  const checkAggressionScale = isEndgame && isWinning ? 0 : context.bestWin >= 74 ? 0.35 : 1;
 
   // 1. Exchange appetite
   const exch = traits.exchangeAppetite ?? 50;
   if (moved.captured) {
-    const bias = (exch - 50) / 50; // -1..+1
-    bonus += bias * 2.6;
+    const bias = (exch - 50) / 50;
+    bonus += bias * 2.4;
     if (isWinning && moved.piece !== 'p') {
-      bonus += 0.9; // Simplifying when ahead is solid chess
+      bonus += 0.7;
     }
     if (bias > 0.2) tags.push('размен');
-  } else if (exch > 65 && !isWinning) {
-    bonus -= 0.4;
   }
 
   // 2. Early castling
   const cast = traits.earlyCastling ?? 50;
   if (moved.flags.includes('k') || moved.flags.includes('q')) {
     const bias = (cast - 30) / 70;
-    bonus += Math.max(0.5, bias * 4.2);
+    bonus += Math.max(0.4, bias * 3.8);
     tags.push('рокировка');
   }
 
@@ -193,15 +393,14 @@ function scoreCandidateStyleAlignment(
   const pawnCare = traits.pawnStructureCare ?? 50;
   const defDelta = countPawnDefects(fenAfter, color) - countPawnDefects(fenBefore, color);
   if (defDelta > 0) {
-    bonus -= ((pawnCare - 40) / 60) * 2.4;
+    bonus -= ((pawnCare - 40) / 60) * 2.2;
   } else if (moved.piece === 'p' && defDelta <= 0 && pawnCare > 60) {
-    bonus += 1.1;
+    bonus += 0.9;
     tags.push('пешечная структура');
   }
 
   // 4. King aggression
   const aggr = traits.kingAggression ?? 50;
-  const enemyKing = getEnemyKingSquare(fenBefore, color);
   if (enemyKing) {
     const fx = from.charCodeAt(0) - 97;
     const fy = parseInt(from[1], 10) - 1;
@@ -211,19 +410,20 @@ function scoreCandidateStyleAlignment(
     const dAfter = Math.hypot(tx - enemyKing.file, ty - enemyKing.rank);
     const aggrBias = (aggr - 50) / 50;
     if (dAfter < dBefore && !(isEndgame && isWinning)) {
-      bonus += aggrBias * 2.2 * checkAggressionScale;
+      bonus += aggrBias * 2.0 * checkAggressionScale;
       if (aggrBias > 0.25 && checkAggressionScale > 0.5) tags.push('давление на короля');
     }
-    if (chess.inCheck() && checkAggressionScale > 0) {
-      bonus += aggrBias * 2.0 * checkAggressionScale;
+    if (givesCheck && checkAggressionScale > 0) {
+      bonus += aggrBias * 1.8 * checkAggressionScale;
       if (aggrBias > 0.2) tags.push('шах');
     }
   }
 
-  // 5. Non-obvious tactics (quiet sharp move or non-trivial multi-move PV)
+  // 5. Non-obvious tactics (suppressed naturally when Elo < 1200 unless trait is super high)
   const nonObv = traits.nonObviousTactics ?? 50;
-  if (!moved.captured && !chess.inCheck() && line.pvUci.length >= 4 && nonObv > 58) {
-    bonus += ((nonObv - 50) / 50) * 1.8;
+  const nonObvScale = clamp((context.effectiveElo - 700) / 1100, 0.2, 1);
+  if (!moved.captured && !givesCheck && line.pvUci.length >= 4 && nonObv > 56) {
+    bonus += ((nonObv - 50) / 50) * 1.8 * nonObvScale;
     if (line.multipv >= 2) tags.push('неочевидный ресурс');
   }
 
@@ -232,69 +432,27 @@ function scoreCandidateStyleAlignment(
   const tx = to.charCodeAt(0) - 97;
   const ty = parseInt(to[1], 10) - 1;
   const centerDist = Math.hypot(tx - 3.5, ty - 3.5);
-  if (centerDist <= 2.2 && activity > 58) {
-    bonus += ((activity - 50) / 50) * 1.3;
+  if (centerDist <= 2.2 && activity > 56) {
+    bonus += ((activity - 50) / 50) * 1.2;
     if (centerDist <= 1.5) tags.push('центр');
   }
 
   // 7. Initiative drive & sacrificial boldness
   const init = traits.initiativeDrive ?? 50;
-  if ((moved.captured || (chess.inCheck() && checkAggressionScale > 0)) && init > 60) {
-    bonus += ((init - 50) / 50) * 1.5 * (moved.captured ? 1 : checkAggressionScale);
+  if ((moved.captured || (givesCheck && checkAggressionScale > 0)) && init > 56) {
+    bonus += ((init - 50) / 50) * 1.4 * (moved.captured ? 1 : checkAggressionScale);
     if (!tags.includes('инициатива') && (moved.captured || checkAggressionScale > 0.5)) {
       tags.push('инициатива');
     }
   }
 
   const sac = traits.sacrificialBoldness ?? 50;
-  if (!isWinning && sac > 62 && line.multipv >= 2 && chess.isAttacked(to as Parameters<Chess['isAttacked']>[0], color === 'w' ? 'b' : 'w')) {
-    bonus += ((sac - 50) / 50) * 1.4;
+  if (!isWinning && sac > 58 && line.multipv >= 2 && chess.isAttacked(to as Parameters<Chess['isAttacked']>[0], color === 'w' ? 'b' : 'w')) {
+    bonus += ((sac - 50) / 50) * 1.3;
     tags.push('смелый риск');
   }
 
   return { bonus, tags, fenAfter };
-}
-
-export function resolveBotTraits(
-  botConfig: BotConfig,
-  side: 'w' | 'b',
-  profiles: PlayerStyleProfile[]
-): {
-  traits: Record<TraitKey, number>;
-  baseAccuracy: number;
-  styleOffset: number;
-  label: string;
-} {
-  const profileId = side === 'w' ? botConfig.whiteProfileId : botConfig.blackProfileId;
-  const manualTraits = side === 'w' ? botConfig.customWhiteTraits : botConfig.customBlackTraits;
-  const targetAcc = side === 'w' ? botConfig.whiteTargetAccuracy : botConfig.blackTargetAccuracy;
-
-  if (profileId !== 'custom') {
-    const found = profiles.find((p) => p.id === profileId);
-    if (found) {
-      const resolved = { ...manualTraits } as Record<TraitKey, number>;
-      for (const k of Object.keys(found.traits) as TraitKey[]) {
-        resolved[k] = found.traits[k]?.value ?? manualTraits[k] ?? 50;
-      }
-      return {
-        traits: resolved,
-        baseAccuracy: targetAcc || found.calibratedAccuracy,
-        styleOffset: found.styleAccuracyOffset,
-        label: found.playerName,
-      };
-    }
-  }
-
-  let energy = 0;
-  for (const k of Object.keys(manualTraits) as TraitKey[]) {
-    energy += Math.abs((manualTraits[k] ?? 50) - 50) * 0.035;
-  }
-  return {
-    traits: manualTraits,
-    baseAccuracy: targetAcc,
-    styleOffset: Number(Math.min(8, 2 + energy).toFixed(1)),
-    label: 'Пользовательский профиль',
-  };
 }
 
 export async function chooseAdaptiveBotMove(params: {
@@ -305,9 +463,40 @@ export async function chooseAdaptiveBotMove(params: {
   profiles: PlayerStyleProfile[];
   plyNumber: number;
   recentFens?: string[];
+  pgnElo?: number;
+  opponentPgnElo?: number;
+  evaluatedMovesBeforeTakeover?: EvaluatedMove[];
+  lastMove?: { from: string; to: string } | null;
 }): Promise<BotMoveDecision> {
-  const { fen, side, botConfig, dbConfig, profiles, plyNumber, recentFens = [] } = params;
-  const { traits, baseAccuracy, styleOffset, label } = resolveBotTraits(botConfig, side, profiles);
+  const {
+    fen,
+    side,
+    botConfig,
+    dbConfig,
+    profiles,
+    plyNumber,
+    recentFens = [],
+    pgnElo,
+    opponentPgnElo,
+    evaluatedMovesBeforeTakeover,
+    lastMove,
+  } = params;
+
+  const ctx = resolveBotTraits(botConfig, side, profiles, {
+    pgnElo,
+    opponentPgnElo,
+    evaluatedMovesBeforeTakeover,
+  });
+
+  const {
+    traits,
+    effectiveTargetAccuracy,
+    styleOffset,
+    effectiveElo,
+    humanityScore,
+    currContextWeight,
+    label,
+  } = ctx;
 
   const visitedFenCounts = new Map<string, number>();
   for (const f of recentFens) {
@@ -318,10 +507,6 @@ export async function chooseAdaptiveBotMove(params: {
   if (!visitedFenCounts.has(currentKey)) {
     visitedFenCounts.set(currentKey, 1);
   }
-
-  const effectiveTargetAccuracy = botConfig.compensateStylePenalty
-    ? Math.min(99, Number((baseAccuracy + styleOffset).toFixed(1)))
-    : baseAccuracy;
 
   // Step 1: Check Opening Book from selected Elo database if enabled
   let bookExhausted = false;
@@ -349,6 +534,8 @@ export async function chooseAdaptiveBotMove(params: {
           bookGamesCount: chosen.total,
           openingName: explorer.opening?.name,
           effectiveTargetAccuracy,
+          effectiveElo,
+          humanityScore,
           explanation: `Книжный ход базы (${dbConfig.minElo}–${dbConfig.maxElo} Elo): встретился в ${chosen.total.toLocaleString('ru-RU')} партиях.`,
         };
       }
@@ -360,10 +547,11 @@ export async function chooseAdaptiveBotMove(params: {
 
   const boardClean = fen.split(' ')[0];
   const approxPieces = boardClean.replace(/[^pnbrqkPNBRQK]/g, '').length;
-  const multiPvCount = approxPieces <= 14 ? 8 : 6;
+  const multiPvCount = effectiveElo < 1200 ? 10 : effectiveElo < 1800 ? 8 : 6;
+  const searchDepth = effectiveElo < 900 ? 9 : effectiveElo < 1600 ? 10 : 11;
 
-  // Step 2: Stockfish Multi-PV adaptive style evaluation
-  const engineLines = await stockfishService.evaluatePosition(fen, 11, multiPvCount);
+  // Step 2: Stockfish Multi-PV evaluation
+  const engineLines = await stockfishService.evaluatePosition(fen, searchDepth, multiPvCount);
   if (engineLines.length === 0) {
     const chess = new Chess(fen);
     const fallback = chess.moves({ verbose: true })[0];
@@ -373,6 +561,8 @@ export async function chooseAdaptiveBotMove(params: {
       source: 'engine',
       bookExhausted,
       effectiveTargetAccuracy,
+      effectiveElo,
+      humanityScore,
       explanation: 'Резервный легальный ход.',
     };
   }
@@ -381,57 +571,82 @@ export async function chooseAdaptiveBotMove(params: {
   const bestWin = getMoverWinProb(engineLines[0].cp, engineLines[0].mate, side);
   const bestHasForcedMate =
     engineLines[0].mate !== null && (side === 'w' ? engineLines[0].mate > 0 : engineLines[0].mate < 0);
+  const bestMateMoves = bestHasForcedMate && engineLines[0].mate !== null ? Math.abs(engineLines[0].mate) : null;
+  const maxSpotMateDepth = maxSpotMateDepthForElo(effectiveElo);
 
-  const baseTolerance = Math.max(0.4, (100 - effectiveTargetAccuracy) * 0.42);
+  // Base Win% error tolerance derived from Elo + target accuracy
+  const eloRatio = clamp((2450 - effectiveElo) / 2000, 0, 1); // ~0.95 at 550 Elo -> 0 at 2450 Elo
+  const eloTolerance = 0.8 + Math.pow(eloRatio, 1.25) * 18.5; // ~18.2% at 550 Elo, ~7.5% at 1400 Elo
+  const accTolerance = Math.max(0.5, (100 - effectiveTargetAccuracy) * 0.45);
+  let allowedLoss = botConfig.usePgnEloCap
+    ? eloTolerance * 0.72 + accTolerance * 0.28
+    : accTolerance;
+
   const composure = traits.complexityComposure ?? 50;
   const blunderComplexity = traits.blunderComplexity ?? 55;
-  const consistency = traits.calculationConsistency ?? 60;
+  const consistency = traits.calculationConsistency ?? 50;
 
-  let allowedLoss = baseTolerance;
   if (plyNumber <= 16) {
-    const opDisc = traits.openingDiscipline ?? 55;
-    allowedLoss *= 1.18 - (opDisc / 100) * 0.52;
+    const opDisc = traits.openingDiscipline ?? 50;
+    allowedLoss *= 1.15 - (opDisc / 100) * 0.45;
   }
 
-  if (complexity < 40 && blunderComplexity >= 60) {
-    allowedLoss *= 0.45;
-  } else if (complexity >= 58) {
-    const composureFactor = 1.35 - (composure / 100) * 0.75;
-    allowedLoss *= composureFactor;
+  if (complexity < 38 && blunderComplexity >= 62 && effectiveElo >= 1200) {
+    allowedLoss *= 0.55;
+  } else if (complexity >= 55) {
+    allowedLoss *= 1.32 - (composure / 100) * 0.65;
   }
 
-  // Defensive resilience vs Advantage conversion modulation
   if (bestWin < 42) {
-    const def = traits.defensiveResilience ?? 55;
-    allowedLoss *= 1.3 - (def / 100) * 0.65;
+    const def = traits.defensiveResilience ?? 50;
+    allowedLoss *= 1.28 - (def / 100) * 0.55;
   } else if (bestWin >= 68) {
-    const conv = traits.advantageConversion ?? 60;
-    allowedLoss *= 1.25 - (conv / 100) * 0.65;
+    const conv = traits.advantageConversion ?? 50;
+    allowedLoss *= 1.22 - (conv / 100) * 0.55;
   }
 
-  // Endgame precision factor
   if (approxPieces <= 12) {
-    const endgameSkill = traits.endgameTechnique ?? 55;
-    allowedLoss *= 1.25 - (endgameSkill / 100) * 0.65;
+    const endgameSkill = traits.endgameTechnique ?? 50;
+    allowedLoss *= 1.22 - (endgameSkill / 100) * 0.55;
   }
 
-  // Consistency narrows random swings
-  allowedLoss *= 1.15 - (consistency / 100) * 0.3;
+  allowedLoss *= 1.18 - (consistency / 100) * 0.32;
 
-  // In clearly winning endgames or forced mates, never drift far from winning lines
-  if (bestHasForcedMate) {
-    allowedLoss = Math.min(allowedLoss, 0.8);
-  } else if (bestWin >= 80 && approxPieces <= 12 && effectiveTargetAccuracy >= 60) {
-    allowedLoss = Math.min(allowedLoss, 2.5);
+  // Overconfidence / Relaxation factor when clearly ahead (Win% >= 78%) on amateur Elo
+  let overconfidentActive = false;
+  const lowEloFactor = clamp((1750 - effectiveElo) / 1300, 0, 1);
+  if (botConfig.enableOverconfidence && bestWin >= 78 && lowEloFactor > 0.08) {
+    const convWeakness = 1 - clamp((traits.advantageConversion - 15) / 85, 0, 1);
+    const relaxMult = 1 + lowEloFactor * (0.45 + convWeakness * 0.55);
+    allowedLoss *= relaxMult;
+    overconfidentActive = true;
   }
 
-  const scoredCandidates = engineLines.map((line) => {
+  // Soft Elo-scaled forced mate & winning-endgame limits (NEVER clamp #-11 at 550 Elo!)
+  if (bestHasForcedMate && bestMateMoves !== null) {
+    if (bestMateMoves <= maxSpotMateDepth) {
+      const mateBudget = bestMateMoves === 1 ? 0.5 : 1.4 + lowEloFactor * 2.5;
+      allowedLoss = Math.min(allowedLoss, mateBudget);
+    }
+    // Deep mates beyond Elo horizon remain open to natural Win% tolerance!
+  } else if (bestWin >= 80 && approxPieces <= 12 && effectiveElo >= 1650) {
+    allowedLoss = Math.min(allowedLoss, 2.5 + clamp((2100 - effectiveElo) / 450, 0, 1) * 2.5);
+  }
+
+  const overBudgetSlope = effectiveElo >= 1650 ? 3.5 : effectiveElo >= 1100 ? 2.2 : 1.35;
+
+  const scoredCandidates = engineLines.map((line, idx) => {
     const win = getMoverWinProb(line.cp, line.mate, side);
     const loss = Math.max(0, bestWin - win);
     const { bonus, tags, fenAfter } = scoreCandidateStyleAlignment(fen, line, side, traits, {
       approxPieces,
       bestWin,
       bestHasForcedMate,
+      maxSpotMateDepth,
+      effectiveElo,
+      humanityScore,
+      enableTunnelVision: botConfig.enableTunnelVision,
+      lastMove,
     });
 
     const nextKey = fenPositionKey(fenAfter);
@@ -439,14 +654,12 @@ export async function chooseAdaptiveBotMove(params: {
     let repetitionPenalty = 0;
 
     if (repeatCount >= 2) {
-      // Would trigger immediate 3-fold repetition draw!
       if (bestWin >= 46) {
         repetitionPenalty = 1000;
       } else if (bestWin < 34) {
-        repetitionPenalty = -14; // Saving a lost game via perpetual/draw is smart
+        repetitionPenalty = -14;
       }
     } else if (repeatCount === 1) {
-      // Returning to an already visited position — avoid aimless shuttling when better or equal
       if (bestWin >= 56) {
         repetitionPenalty = 65;
       } else if (bestWin >= 46) {
@@ -456,12 +669,15 @@ export async function chooseAdaptiveBotMove(params: {
       }
     }
 
-    // Penalize moves exceeding allowed Win% loss budget heavily
-    const overBudgetPenalty = loss > allowedLoss ? (loss - allowedLoss) * 3.8 : loss * 0.55;
+    const overBudgetPenalty =
+      loss > allowedLoss
+        ? (loss - allowedLoss) * overBudgetSlope + allowedLoss * 0.4
+        : loss * 0.4;
     const totalScore = bonus - overBudgetPenalty - repetitionPenalty;
 
     return {
       line,
+      pvIndex: idx + 1,
       loss,
       bonus,
       tags,
@@ -471,9 +687,35 @@ export async function chooseAdaptiveBotMove(params: {
   });
 
   scoredCandidates.sort((a, b) => b.totalScore - a.totalScore);
-  let topChoice = scoredCandidates[0];
 
-  // Safety net: if even all Multi-PV candidates happen to repeat and we are winning, search remaining legal moves
+  // Probabilistic Boltzmann / Softmax selection across Multi-PV lines scaled by Elo temperature
+  let temperature = 0.35 + Math.pow(eloRatio, 1.35) * 6.2;
+  temperature *= 1.18 - (consistency / 100) * 0.34;
+  if (overconfidentActive) {
+    temperature *= 1.32;
+  }
+
+  // Filter out 3-fold repetition traps or extreme unforced collapses when safe alternatives exist
+  const viablePool = scoredCandidates.filter((c) => c.repeatCount < 2 || bestWin < 46);
+  const pool = viablePool.length > 0 ? viablePool : scoredCandidates;
+
+  const maxScore = pool[0].totalScore;
+  const weights = pool.map((c) => Math.exp(clamp((c.totalScore - maxScore) / Math.max(0.25, temperature), -20, 0)));
+  const weightSum = weights.reduce((s, w) => s + w, 0);
+
+  let topChoice = pool[0];
+  if (weightSum > 0 && pool.length > 1) {
+    let roll = Math.random() * weightSum;
+    for (let i = 0; i < pool.length; i++) {
+      roll -= weights[i];
+      if (roll <= 0) {
+        topChoice = pool[i];
+        break;
+      }
+    }
+  }
+
+  // Safety net: if even sampled candidate triggers repetition while winning, pick non-repeating legal move
   if (topChoice.repeatCount >= 1 && bestWin >= 60) {
     const chess = new Chess(fen);
     const legal = chess.moves({ verbose: true });
@@ -482,11 +724,10 @@ export async function chooseAdaptiveBotMove(params: {
       probe.move(lm);
       const rk = fenPositionKey(probe.fen());
       if ((visitedFenCounts.get(rk) ?? 0) === 0) {
-        // Check if this legal move is already in engineLines
         const matched = scoredCandidates.find(
           (c) => c.line.pvUci[0] === `${lm.from}${lm.to}${lm.promotion ?? ''}`
         );
-        if (matched && matched.loss <= 15) {
+        if (matched && matched.loss <= Math.max(16, allowedLoss * 1.4)) {
           topChoice = matched;
           break;
         }
@@ -497,11 +738,22 @@ export async function chooseAdaptiveBotMove(params: {
   const chosenUci = topChoice.line.pvUci[0];
   const chosenSan = topChoice.line.pvSan[0] || chosenUci;
 
-  const styleDesc =
-    topChoice.tags.length > 0 ? `черты: ${topChoice.tags.join(', ')}` : 'оптимальный баланс точности и стиля';
-  const compText = botConfig.compensateStylePenalty
-    ? `компенсированная точность ${effectiveTargetAccuracy}% (+${styleOffset}%)`
-    : `целевая точность ${effectiveTargetAccuracy}%`;
+  const reasons: string[] = [];
+  if (topChoice.pvIndex > 1) {
+    reasons.push(`${topChoice.pvIndex}-я линия по температуре ~${effectiveElo} Elo`);
+  }
+  if (overconfidentActive) {
+    reasons.push('расслабление при перевесе');
+  }
+  if (topChoice.tags.length > 0) {
+    reasons.push(topChoice.tags.join(', '));
+  }
+  if (currContextWeight > 0) {
+    const pctCurr = Math.round(currContextWeight * 100);
+    reasons.push(`контекст ${pctCurr}/${100 - pctCurr}`);
+  }
+  const styleDesc = reasons.length > 0 ? reasons.join(' · ') : 'баланс рейтинга и стиля';
+  const compNote = styleOffset > 0 ? `, компенсация +${styleOffset}%` : '';
 
   return {
     uci: chosenUci,
@@ -509,6 +761,8 @@ export async function chooseAdaptiveBotMove(params: {
     source: 'engine',
     bookExhausted,
     effectiveTargetAccuracy,
-    explanation: `Бот (${label}, ${compText}): ${styleDesc}; потеря оценки ${topChoice.loss.toFixed(1)}% Win.`,
+    effectiveElo,
+    humanityScore,
+    explanation: `Бот (${label}, ~${effectiveElo} Elo, чел. ${humanityScore}%${compNote}): ${styleDesc}; потеря ${topChoice.loss.toFixed(1)}% Win.`,
   };
 }

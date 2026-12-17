@@ -185,6 +185,10 @@ export default function App() {
     whiteTargetAccuracy: 82,
     blackTargetAccuracy: 82,
     compensateStylePenalty: true,
+    usePgnEloCap: true,
+    useDynamicContextBlend: true,
+    enableOverconfidence: true,
+    enableTunnelVision: true,
     useOpeningBookFromDb: false,
     bookMoveMode: 'most_popular',
     moveDelayMs: 550,
@@ -776,8 +780,22 @@ export default function App() {
       });
 
       if (!analysisSignalRef.current.cancelled && finalEvaluated.length > 0) {
-        const wProf = buildPlayerStyleProfile(gameMeta.whiteName, finalEvaluated, 'w');
-        const bProf = buildPlayerStyleProfile(gameMeta.blackName, finalEvaluated, 'b');
+        const wProf = buildPlayerStyleProfile(
+          gameMeta.whiteName,
+          finalEvaluated,
+          'w',
+          undefined,
+          gameMeta.whiteElo,
+          gameMeta.blackElo
+        );
+        const bProf = buildPlayerStyleProfile(
+          gameMeta.blackName,
+          finalEvaluated,
+          'b',
+          undefined,
+          gameMeta.blackElo,
+          gameMeta.whiteElo
+        );
         setCurrentWhiteProfile(wProf);
         setCurrentBlackProfile(bProf);
 
@@ -911,6 +929,14 @@ export default function App() {
     setActiveTab('bots');
   };
 
+  const activeTakeoverPly =
+    isInVariation && variationAnchorPly !== null ? variationAnchorPly + variationStep : currentPly;
+
+  const evaluatedMovesBeforeTakeover = useMemo(() => {
+    const cutoff = isInVariation && variationAnchorPly !== null ? variationAnchorPly : currentPly;
+    return evaluatedMoves.filter((m) => m.ply <= cutoff);
+  }, [evaluatedMoves, isInVariation, variationAnchorPly, currentPly]);
+
   const triggerSingleBotMove = useCallback(async () => {
     if (isBotThinking || currentChess.isGameOver() || isThreefoldRepetition) return;
     setIsBotThinking(true);
@@ -921,8 +947,7 @@ export default function App() {
         ...(currentBlackProfile ? [{ ...currentBlackProfile, id: '__curr_black__' }] : []),
         ...savedProfiles,
       ];
-      const activePly =
-        isInVariation && variationAnchorPly !== null ? variationAnchorPly + variationStep : currentPly;
+      const activePly = activeTakeoverPly;
 
       const decision = await chooseAdaptiveBotMove({
         fen: currentFen,
@@ -932,6 +957,10 @@ export default function App() {
         profiles: allProfiles,
         plyNumber: activePly + 1,
         recentFens,
+        pgnElo: side === 'w' ? gameMeta.whiteElo : gameMeta.blackElo,
+        opponentPgnElo: side === 'w' ? gameMeta.blackElo : gameMeta.whiteElo,
+        evaluatedMovesBeforeTakeover,
+        lastMove: currentMoveNode ? { from: currentMoveNode.from, to: currentMoveNode.to } : null,
       });
 
       if (decision.bookExhausted && botConfig.useOpeningBookFromDb) {
@@ -963,14 +992,15 @@ export default function App() {
     currentWhiteProfile,
     currentBlackProfile,
     savedProfiles,
-    isInVariation,
-    variationAnchorPly,
-    variationStep,
+    activeTakeoverPly,
     currentFen,
     botConfig,
     dbConfig,
-    currentPly,
     recentFens,
+    gameMeta.whiteElo,
+    gameMeta.blackElo,
+    evaluatedMovesBeforeTakeover,
+    currentMoveNode,
     applyMoveOnBoard,
   ]);
 
@@ -1339,6 +1369,9 @@ export default function App() {
                 profiles={savedProfiles}
                 currentWhiteProfile={currentWhiteProfile}
                 currentBlackProfile={currentBlackProfile}
+                pgnWhiteElo={gameMeta.whiteElo}
+                pgnBlackElo={gameMeta.blackElo}
+                evaluatedMovesBeforeTakeover={evaluatedMovesBeforeTakeover}
                 dbConfig={dbConfig}
                 isBotThinking={isBotThinking}
                 bookStatusMessage={bookStatusMessage}
