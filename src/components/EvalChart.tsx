@@ -149,6 +149,7 @@ export const EvalChart: React.FC<EvalChartProps> = ({
             const isNotable =
               cls === 'true_brilliant' ||
               cls === 'brilliant' ||
+              cls === 'etude_brilliant' ||
               cls === 'tactical_shot' ||
               cls === 'quiet_move' ||
               cls === 'great' ||

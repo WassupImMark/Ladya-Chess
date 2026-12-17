@@ -20,6 +20,15 @@ export const MOVE_CLASS_META: Record<MoveClass, MoveClassMeta> = {
     bgSoft: 'rgba(34, 211, 238, 0.15)',
     order: 2,
   },
+  etude_brilliant: {
+    id: 'etude_brilliant',
+    label: 'Этюдный бриллиант',
+    shortDesc: 'Жертва или форсированное ускорение мата в уже выигранной позиции (Win% ≥ 88%)',
+    symbol: '!!✧',
+    color: '#2DD4BF',
+    bgSoft: 'rgba(45, 212, 191, 0.16)',
+    order: 3,
+  },
   tactical_shot: {
     id: 'tactical_shot',
     label: 'Тактический удар',
@@ -27,7 +36,7 @@ export const MOVE_CLASS_META: Record<MoveClass, MoveClassMeta> = {
     symbol: '⚡',
     color: '#38BDF8',
     bgSoft: 'rgba(56, 189, 248, 0.15)',
-    order: 3,
+    order: 4,
   },
   quiet_move: {
     id: 'quiet_move',
@@ -36,7 +45,7 @@ export const MOVE_CLASS_META: Record<MoveClass, MoveClassMeta> = {
     symbol: '◈',
     color: '#A78BFA',
     bgSoft: 'rgba(167, 139, 250, 0.15)',
-    order: 4,
+    order: 5,
   },
   great: {
     id: 'great',
@@ -45,7 +54,7 @@ export const MOVE_CLASS_META: Record<MoveClass, MoveClassMeta> = {
     symbol: '!',
     color: '#60A5FA',
     bgSoft: 'rgba(96, 165, 250, 0.16)',
-    order: 5,
+    order: 6,
   },
   best: {
     id: 'best',
@@ -54,7 +63,7 @@ export const MOVE_CLASS_META: Record<MoveClass, MoveClassMeta> = {
     symbol: '★',
     color: '#34D399',
     bgSoft: 'rgba(52, 211, 153, 0.15)',
-    order: 6,
+    order: 7,
   },
   theory: {
     id: 'theory',
@@ -63,7 +72,7 @@ export const MOVE_CLASS_META: Record<MoveClass, MoveClassMeta> = {
     symbol: '📖',
     color: '#C084FC',
     bgSoft: 'rgba(192, 132, 252, 0.14)',
-    order: 7,
+    order: 8,
   },
   solid: {
     id: 'solid',
@@ -72,7 +81,7 @@ export const MOVE_CLASS_META: Record<MoveClass, MoveClassMeta> = {
     symbol: '◆',
     color: '#86EFAC',
     bgSoft: 'rgba(134, 239, 172, 0.13)',
-    order: 8,
+    order: 9,
   },
   good: {
     id: 'good',
@@ -81,7 +90,7 @@ export const MOVE_CLASS_META: Record<MoveClass, MoveClassMeta> = {
     symbol: '✓',
     color: '#A3E635',
     bgSoft: 'rgba(163, 230, 53, 0.13)',
-    order: 9,
+    order: 10,
   },
   inaccuracy: {
     id: 'inaccuracy',
@@ -90,7 +99,7 @@ export const MOVE_CLASS_META: Record<MoveClass, MoveClassMeta> = {
     symbol: '?!',
     color: '#FBBF24',
     bgSoft: 'rgba(251, 191, 36, 0.16)',
-    order: 10,
+    order: 11,
   },
   mistake: {
     id: 'mistake',
@@ -99,7 +108,7 @@ export const MOVE_CLASS_META: Record<MoveClass, MoveClassMeta> = {
     symbol: '?',
     color: '#FB923C',
     bgSoft: 'rgba(251, 146, 60, 0.17)',
-    order: 11,
+    order: 12,
   },
   blunder: {
     id: 'blunder',
@@ -108,7 +117,7 @@ export const MOVE_CLASS_META: Record<MoveClass, MoveClassMeta> = {
     symbol: '??',
     color: '#F87171',
     bgSoft: 'rgba(248, 113, 113, 0.18)',
-    order: 12,
+    order: 13,
   },
   missed_opportunity: {
     id: 'missed_opportunity',
@@ -117,7 +126,7 @@ export const MOVE_CLASS_META: Record<MoveClass, MoveClassMeta> = {
     symbol: '◐',
     color: '#FACC15',
     bgSoft: 'rgba(250, 204, 21, 0.16)',
-    order: 13,
+    order: 14,
   },
   missed_win: {
     id: 'missed_win',
@@ -126,7 +135,7 @@ export const MOVE_CLASS_META: Record<MoveClass, MoveClassMeta> = {
     symbol: '⊘',
     color: '#EF4444',
     bgSoft: 'rgba(239, 68, 68, 0.18)',
-    order: 14,
+    order: 15,
   },
 };
 
@@ -694,11 +703,11 @@ export function classifyEvaluatedMove(input: ClassifyMoveInput): {
       : `2-я линия даёт лишь перевес (${(pv2MoverCp / 100).toFixed(1)}) без форсированного мата`
     : `2-я линия хуже на ${gapToSecond.toFixed(0)}% Win`;
 
-  // 1. True Brilliant (!!+): ONLY real multi-ply sacrifices or sound underpromotions with massive gap/mate separation & complexity
+  // 1. True Brilliant (!!+): ONLY real multi-ply sacrifices or sound underpromotions with massive gap/mate separation & complexity (Win% < 88%)
   if (
     ply >= 8 &&
     (pv1Match || winProbLoss <= 1.0) &&
-    (bestWinProb < 92 || (hasSacrificialMateSeparation && moverMate1 !== null && moverMate1 >= 3)) &&
+    bestWinProb < 88 &&
     winProbAfter >= 48 &&
     !obviousFreeCapture &&
     !isRecapture &&
@@ -732,11 +741,11 @@ export function classifyEvaluatedMove(input: ClassifyMoveInput): {
     };
   }
 
-  // 2. Classic Brilliant (!!): genuine SEE-verified material sacrifice that keeps/wins advantage or forces mate
+  // 2. Classic Brilliant (!!): genuine SEE-verified material sacrifice that keeps/wins advantage or forces mate (Win% < 88%)
   if (
     ply >= 6 &&
     (pv1Match || winProbLoss <= 1.8) &&
-    (bestWinProb < 93.5 || hasSacrificialMateSeparation) &&
+    bestWinProb < 88 &&
     winProbAfter >= 47 &&
     !obviousFreeCapture &&
     !isRecapture &&
@@ -759,6 +768,93 @@ export function classifyEvaluatedMove(input: ClassifyMoveInput): {
       reason: hasSacrificialMateSeparation
         ? `Жертва (~${netSacrifice.toFixed(1)} пеш.) с форсированным матом в ${moverMate1}: ${mateSepReason}.`
         : `Обоснованная жертва (~${netSacrifice.toFixed(1)} пеш.) с тактической компенсацией (отрыв ${gapToSecond.toFixed(1)}% Win, сложность ${complexity}/100).`,
+    };
+  }
+
+  // 3. Etude Brilliant (!!✧): genuine sacrifice or mate acceleration in an already winning position (Win% >= 88%)
+  const moverMateAfter =
+    mateAfter !== null ? (color === 'w' ? mateAfter : -mateAfter) : null;
+  const rawCpAfterMover = color === 'w' ? evalAfterCp : -evalAfterCp;
+  let matesNow = false;
+  let seeRiskOnTarget = 0;
+  try {
+    const chessAfterEval = new Chess(fenAfter);
+    matesNow = chessAfterEval.isCheckmate();
+    seeRiskOnTarget = seeOnSquare(chessAfterEval, toSq);
+  } catch {
+    matesNow = false;
+    seeRiskOnTarget = 0;
+  }
+
+  const matePreserved =
+    moverMate1 === null ||
+    moverMate1 <= 0 ||
+    matesNow ||
+    (moverMateAfter !== null && moverMateAfter > 0 && moverMateAfter <= moverMate1);
+  const cpPreserved =
+    matesNow ||
+    (moverMateAfter !== null && moverMateAfter > 0) ||
+    rawCpAfterMover >= rawCpBeforeMover - 45;
+
+  const isQueenPromo = uci.length > 4 && uci[4] === 'q';
+  const effectiveSacSize = Math.max(
+    netSacrifice,
+    givesCheck || (moverMate1 !== null && moverMate1 > 0) ? seeRiskOnTarget : 0
+  );
+  const hasWinningSacrifice =
+    isUnderpromotion ||
+    netSacrifice >= 1.5 ||
+    (seeRiskOnTarget >= 2.5 && (givesCheck || (moverMate1 !== null && moverMate1 > 0)));
+
+  const hasMateAcceleration =
+    moverMate1 !== null &&
+    moverMate1 >= 2 &&
+    matePreserved &&
+    !isQueenPromo &&
+    (moverMate2 === null ||
+      moverMate2 <= 0 ||
+      moverMate2 >= moverMate1 + 2 ||
+      (moverMate2 >= moverMate1 + 1 && (hasWinningSacrifice || tacticalMotif !== null)));
+
+  if (
+    ply >= 6 &&
+    bestWinProb >= 88 &&
+    (pv1Match || winProbLoss <= 1.2) &&
+    winProbAfter >= 84 &&
+    matePreserved &&
+    cpPreserved &&
+    !obviousFreeCapture &&
+    !isRecapture &&
+    !isEqualOrBetterTrade &&
+    (hasWinningSacrifice || hasMateAcceleration)
+  ) {
+    const mateCompareDesc =
+      moverMate1 !== null && moverMate1 > 0
+        ? moverMate2 !== null && moverMate2 > 0
+          ? ` (2-я линия — более долгий мат в ${moverMate2} ход.)`
+          : ' (2-я линия не даёт форсированного мата)'
+        : '';
+    const etudeReason = isUnderpromotion
+      ? `Этюдное слабое превращение в выигранной позиции${mateCompareDesc}.`
+      : hasWinningSacrifice && moverMate1 !== null && moverMate1 > 0
+        ? `Этюдная жертва (~${effectiveSacSize.toFixed(1)} пеш.) с форсированным матом в ${moverMate1} ход.${mateCompareDesc}.`
+        : hasWinningSacrifice
+          ? `Этюдная жертва (~${effectiveSacSize.toFixed(1)} пеш.) для чёткой реализации перевеса (сложность ${complexity}/100).`
+          : `Этюдное ускорение мата (мат в ${moverMate1} ход.)${mateCompareDesc}.`;
+
+    return {
+      classification: 'etude_brilliant',
+      winProbBefore: bestWinProb,
+      winProbAfter,
+      winProbLoss,
+      bestWinProb,
+      evalBeforeCp,
+      mateBefore,
+      evalAfterCp,
+      mateAfter,
+      bestMoveUci,
+      bestMoveSan,
+      reason: etudeReason,
     };
   }
 
@@ -1053,6 +1149,7 @@ export function estimatePerformanceElo(
   const brilliants = playerMoves.filter(
     (m) => m.classification === 'brilliant' || m.classification === 'true_brilliant'
   ).length;
+  const etudes = playerMoves.filter((m) => m.classification === 'etude_brilliant').length;
   const greats = playerMoves.filter((m) => m.classification === 'great').length;
 
   // Missed short forced mates (<= 3 moves) strongly indicate lower tactical calculation ceiling
@@ -1072,7 +1169,7 @@ export function estimatePerformanceElo(
 
   const complexityBonus = (avgComplexity - 44) * 3.4 * cleanFactor;
   const tacticalAdj =
-    (brilliants * 50 + greats * 18) * cleanFactor -
+    (brilliants * 50 + etudes * 40 + greats * 18) * cleanFactor -
     blunders * 115 -
     missedWins * 95 -
     mistakes * 28 -
@@ -1097,8 +1194,74 @@ export function estimatePerformanceElo(
 }
 
 /**
- * Computes raw accuracy and opponent-calibrated + complexity-weighted accuracy.
- * Prevents inflated 88-99% scores from obvious recaptures, mop-up phases, or opponent blunders.
+ * Estimates literal "Сила игры" Elo (400..2850) strictly from move accuracy, complexity,
+ * tactical finds (including etude brilliants), and user's own errors — WITHOUT PGN Elo anchor
+ * or opponent-rating deflation.
+ */
+export function estimateLiteralPerformanceElo(
+  moves: EvaluatedMove[],
+  color: 'w' | 'b',
+  purePrecisionAccuracy: number
+): number {
+  const playerMoves = moves.filter((m) => m.color === color);
+  if (playerMoves.length === 0) return 1200;
+
+  const baseElo = baselineEloFromAccuracy(purePrecisionAccuracy);
+
+  const avgComplexity =
+    playerMoves.reduce((sum, m) => sum + m.complexity, 0) / playerMoves.length;
+
+  const blunders = playerMoves.filter((m) => m.classification === 'blunder').length;
+  const missedWins = playerMoves.filter((m) => m.classification === 'missed_win').length;
+  const mistakes = playerMoves.filter((m) => m.classification === 'mistake').length;
+  const brilliants = playerMoves.filter(
+    (m) => m.classification === 'brilliant' || m.classification === 'true_brilliant'
+  ).length;
+  const etudes = playerMoves.filter((m) => m.classification === 'etude_brilliant').length;
+  const tacticalShots = playerMoves.filter(
+    (m) =>
+      m.classification === 'tactical_shot' ||
+      m.classification === 'quiet_move' ||
+      m.classification === 'great'
+  ).length;
+
+  let missedShortMates = 0;
+  for (const m of playerMoves) {
+    if (m.mateBefore !== null) {
+      const moverMateBefore = color === 'w' ? m.mateBefore : -m.mateBefore;
+      const moverMateAfter = m.mateAfter !== null ? (color === 'w' ? m.mateAfter : -m.mateAfter) : null;
+      if (moverMateBefore > 0 && moverMateBefore <= 3 && (moverMateAfter === null || moverMateAfter <= 0)) {
+        missedShortMates++;
+      }
+    }
+  }
+
+  const errorRate = (blunders + missedWins + mistakes * 0.45) / Math.max(1, playerMoves.length);
+  const cleanFactor = Math.max(0.25, 1 - errorRate * 4.2);
+
+  const complexityBonus = (avgComplexity - 40) * 3.6 * cleanFactor;
+  const tacticalAdj =
+    (brilliants * 55 + etudes * 45 + tacticalShots * 18) * cleanFactor -
+    blunders * 120 -
+    missedWins * 95 -
+    mistakes * 30 -
+    missedShortMates * 85;
+
+  let literalElo = baseElo + complexityBonus + tacticalAdj;
+
+  // Keep realistic guardrails when player actually commits gross errors
+  if (blunders + missedWins >= 2) {
+    literalElo = Math.min(literalElo, 1420 - Math.min(450, (blunders + missedWins - 2) * 140));
+  } else if (blunders + missedWins === 1 && mistakes >= 2) {
+    literalElo = Math.min(literalElo, 1680);
+  }
+
+  const clamped = Math.max(400, Math.min(2850, literalElo));
+  return Math.round(clamped / 10) * 10;
+}
+
+/**
+ * Computes raw accuracy, pure precision accuracy (for literal Elo), and opponent-calibrated accuracy.
  */
 export function computeCalibratedAccuracies(
   moves: EvaluatedMove[],
@@ -1107,13 +1270,19 @@ export function computeCalibratedAccuracies(
 ): {
   rawAccuracy: number;
   calibratedAccuracy: number;
+  purePrecisionAccuracy: number;
   opponentAccuracyAvg: number;
 } {
   const playerMoves = moves.filter((m) => m.color === color);
   const opponentMoves = moves.filter((m) => m.color !== color);
 
   if (playerMoves.length === 0) {
-    return { rawAccuracy: 0, calibratedAccuracy: 0, opponentAccuracyAvg: 0 };
+    return {
+      rawAccuracy: 0,
+      calibratedAccuracy: 0,
+      purePrecisionAccuracy: 0,
+      opponentAccuracyAvg: 0,
+    };
   }
 
   const rawList = playerMoves.map((m) => moveAccuracyFromWinLoss(m.winProbLoss));
@@ -1125,6 +1294,8 @@ export function computeCalibratedAccuracies(
 
   let weightedSum = 0;
   let weightTotal = 0;
+  let pureWeightedSum = 0;
+  let pureWeightTotal = 0;
 
   for (let i = 0; i < playerMoves.length; i++) {
     const m = playerMoves[i];
@@ -1138,25 +1309,44 @@ export function computeCalibratedAccuracies(
 
     const alreadyDecided = m.winProbBefore >= 90 || m.winProbBefore <= 10;
     const isHeavyBlunder = m.classification === 'blunder' || m.classification === 'missed_win';
+    const isBrilliantClass =
+      m.classification === 'true_brilliant' ||
+      m.classification === 'brilliant' ||
+      m.classification === 'etude_brilliant';
 
     let weight = 0.6 + (m.complexity / 100) * 0.95;
+    let pureWeight = 0.7 + (m.complexity / 100) * 0.75;
+
     if (alreadyDecided && !isHeavyBlunder) {
-      weight *= 0.22; // Pushing passed pawns at -40 eval shouldn't inflate game accuracy
+      weight *= isBrilliantClass ? 0.65 : 0.22; // Pushing passed pawns at -40 eval shouldn't inflate baseline accuracy
+      pureWeight *= isBrilliantClass ? 1.15 : 0.45;
     } else if (isObviousRecapture && !isHeavyBlunder) {
       weight *= 0.45;
+      pureWeight *= 0.65;
     }
     if (m.classification === 'theory') {
       weight *= 0.5;
+      pureWeight *= 0.65;
+    }
+    if (isBrilliantClass) {
+      pureWeight = Math.max(pureWeight, 1.2);
     }
     if (isHeavyBlunder) {
       weight = Math.max(weight, 1.35);
+      pureWeight = Math.max(pureWeight, 1.35);
     }
 
     weightedSum += acc * weight;
     weightTotal += weight;
+    pureWeightedSum += acc * pureWeight;
+    pureWeightTotal += pureWeight;
   }
 
   let calibrated = weightTotal > 0 ? weightedSum / weightTotal : rawAccuracy;
+  const pureWeighted = pureWeightTotal > 0 ? pureWeightedSum / pureWeightTotal : rawAccuracy;
+  const purePrecisionAccuracy = Number(
+    Math.max(0, Math.min(100, rawAccuracy * 0.35 + pureWeighted * 0.65)).toFixed(1)
+  );
 
   const oppBlunders = opponentMoves.filter(
     (m) => m.classification === 'blunder' || m.classification === 'missed_win'
@@ -1178,6 +1368,7 @@ export function computeCalibratedAccuracies(
   return {
     rawAccuracy: Number(rawAccuracy.toFixed(1)),
     calibratedAccuracy: Number(Math.max(0, Math.min(100, calibrated)).toFixed(1)),
+    purePrecisionAccuracy,
     opponentAccuracyAvg: Number(opponentAccuracyAvg.toFixed(1)),
   };
 }

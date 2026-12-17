@@ -27,6 +27,7 @@ type HistoryFilter = 'all' | 'highlights' | 'mistakes';
 const SUMMARY_CLASSES: MoveClass[] = [
   'true_brilliant',
   'brilliant',
+  'etude_brilliant',
   'tactical_shot',
   'quiet_move',
   'great',
@@ -44,6 +45,7 @@ function computeClassCounts(
   const counts: Record<MoveClass, number> = {
     true_brilliant: 0,
     brilliant: 0,
+    etude_brilliant: 0,
     tactical_shot: 0,
     quiet_move: 0,
     great: 0,
@@ -143,11 +145,13 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
       const hasHighlights =
         whiteCounts.true_brilliant +
           whiteCounts.brilliant +
+          whiteCounts.etude_brilliant +
           whiteCounts.tactical_shot +
           whiteCounts.quiet_move +
           whiteCounts.great +
           blackCounts.true_brilliant +
           blackCounts.brilliant +
+          blackCounts.etude_brilliant +
           blackCounts.tactical_shot +
           blackCounts.quiet_move +
           blackCounts.great >
@@ -492,7 +496,13 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
                         )}
                         {whiteProfile && (
                           <span className="font-mono-num text-[11px] text-[var(--text-secondary)]">
-                            · {whiteProfile.calibratedAccuracy}% · ~{whiteProfile.estimatedElo} Elo
+                            · {whiteProfile.calibratedAccuracy}% · Сила ~
+                            <span className="text-[var(--accent-primary)] font-semibold">
+                              {whiteProfile.literalElo ?? whiteProfile.estimatedElo}
+                            </span>{' '}
+                            <span className="text-[var(--text-muted)]">
+                              (база ~{whiteProfile.estimatedElo})
+                            </span>
                           </span>
                         )}
                       </div>
@@ -514,7 +524,13 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
                         )}
                         {blackProfile && (
                           <span className="font-mono-num text-[11px] text-[var(--text-secondary)]">
-                            · {blackProfile.calibratedAccuracy}% · ~{blackProfile.estimatedElo} Elo
+                            · {blackProfile.calibratedAccuracy}% · Сила ~
+                            <span className="text-[var(--accent-primary)] font-semibold">
+                              {blackProfile.literalElo ?? blackProfile.estimatedElo}
+                            </span>{' '}
+                            <span className="text-[var(--text-muted)]">
+                              (база ~{blackProfile.estimatedElo})
+                            </span>
                           </span>
                         )}
                       </div>

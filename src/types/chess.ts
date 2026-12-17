@@ -5,6 +5,7 @@ export type PieceStyle = 'cburnett' | 'merida' | 'alpha' | 'california';
 export type MoveClass =
   | 'true_brilliant'
   | 'brilliant'
+  | 'etude_brilliant'
   | 'tactical_shot'
   | 'quiet_move'
   | 'great'
@@ -137,8 +138,10 @@ export interface PlayerStyleProfile {
   calibratedAccuracy: number;
   /** Opponent average blunder/mistake rate observed against this player */
   opponentAccuracyAvg: number;
-  /** Estimated game performance Elo based on precision, complexity, and blunders */
+  /** Realistic baseline performance Elo anchored with PGN/opponent (used by adaptive bots) */
   estimatedElo: number;
+  /** Literal game strength Elo based purely on move precision and tactics without PGN anchor */
+  literalElo?: number;
   /** 0..100 score reflecting human fallibility (higher at lower Elo / volatile play) */
   humanityScore?: number;
   /** Phase-by-phase accuracy breakdown (Chessis style) */

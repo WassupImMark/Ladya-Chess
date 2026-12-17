@@ -118,17 +118,19 @@ const ProfileCard: React.FC<{
           </p>
         </div>
 
-        <div className="flex items-center gap-6 shrink-0">
+        <div className="flex flex-wrap items-center gap-6 shrink-0">
           <div className="text-right">
-            <div className="text-[11px] text-[var(--text-muted)]">Оцен. сила · Человечность</div>
+            <div className="text-[11px] text-[var(--text-muted)]">
+              Сила игры · Базовый уровень
+            </div>
             <div className="text-2xl font-bold font-mono-num text-[var(--text-primary)]">
-              ~{profile.estimatedElo}{' '}
-              <span className="text-sm font-medium text-[var(--text-muted)]">
-                · {profile.humanityScore ?? 50}% чел.
+              ~{profile.literalElo ?? profile.estimatedElo}{' '}
+              <span className="text-sm font-medium text-[var(--text-secondary)]">
+                · база ~{profile.estimatedElo}
               </span>
             </div>
             <div className="text-[11px] text-[var(--text-muted)] font-mono-num">
-              Деб: {profile.phaseAccuracies?.opening ?? '—'}% · Мит: {profile.phaseAccuracies?.middlegame ?? '—'}% · Энд: {profile.phaseAccuracies?.endgame ?? '—'}%
+              Человечность {profile.humanityScore ?? 50}% · Деб: {profile.phaseAccuracies?.opening ?? '—'}% · Мит: {profile.phaseAccuracies?.middlegame ?? '—'}% · Энд: {profile.phaseAccuracies?.endgame ?? '—'}%
             </div>
           </div>
 
@@ -208,7 +210,7 @@ const ProfileCard: React.FC<{
         <div className="pt-3 border-t border-[var(--border-hairline)] space-y-5">
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--text-muted)]">
             <span>
-              Все {ALL_TRAIT_KEYS.length} характеристик откалиброваны относительно силы (~{profile.pgnElo ?? profile.estimatedElo} Elo · 50 = норма лиги)
+              Все {ALL_TRAIT_KEYS.length} характеристик откалиброваны относительно базового уровня (~{profile.pgnElo ?? profile.estimatedElo} Elo · 50 = норма лиги)
             </span>
             <span className="font-mono-num">
               Компенсация стиля: +{profile.styleAccuracyOffset}%

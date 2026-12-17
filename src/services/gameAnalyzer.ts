@@ -209,6 +209,7 @@ export async function runTwoPassGameAnalysis(options: {
       const isInterestingClass =
         m.classification === 'true_brilliant' ||
         m.classification === 'brilliant' ||
+        m.classification === 'etude_brilliant' ||
         m.classification === 'tactical_shot' ||
         m.classification === 'quiet_move' ||
         m.classification === 'great' ||

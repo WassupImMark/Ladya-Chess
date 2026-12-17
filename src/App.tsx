@@ -827,9 +827,12 @@ export default function App() {
         setCurrentWhiteProfile(wProf);
         setCurrentBlackProfile(bProf);
 
-        // Play celebratory chime if game has Brilliant or True Brilliant
+        // Play celebratory chime if game has Brilliant, True Brilliant, or Etude Brilliant
         const hasBrilliant = finalEvaluated.some(
-          (m) => m.classification === 'true_brilliant' || m.classification === 'brilliant'
+          (m) =>
+            m.classification === 'true_brilliant' ||
+            m.classification === 'brilliant' ||
+            m.classification === 'etude_brilliant'
         );
         if (hasBrilliant) soundEngine.play('brilliant');
 

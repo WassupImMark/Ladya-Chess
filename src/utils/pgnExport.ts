@@ -38,6 +38,7 @@ function moveClassToNag(cls: MoveClass): string | null {
   switch (cls) {
     case 'true_brilliant':
     case 'brilliant':
+    case 'etude_brilliant':
       return '$3';
     case 'great':
     case 'tactical_shot':

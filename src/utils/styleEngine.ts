@@ -8,8 +8,10 @@ import {
   TraitMetric,
 } from '../types/chess';
 import {
+  baselineEloFromAccuracy,
   computeCalibratedAccuracies,
   detectGamePhaseBoundaries,
+  estimateLiteralPerformanceElo,
   estimatePerformanceElo,
   expectedAccuracyForElo,
   moveAccuracyFromWinLoss,
@@ -470,13 +472,11 @@ export function buildPlayerStyleProfile(
   opponentPgnElo?: number
 ): PlayerStyleProfile {
   const playerMoves = moves.filter((m) => m.color === color);
-  const { rawAccuracy, calibratedAccuracy, opponentAccuracyAvg } = computeCalibratedAccuracies(
-    moves,
-    color,
-    opponentPgnElo
-  );
+  const { rawAccuracy, calibratedAccuracy, purePrecisionAccuracy, opponentAccuracyAvg } =
+    computeCalibratedAccuracies(moves, color, opponentPgnElo);
   const phaseAccuracies = computePhaseAccuracies(moves, color);
   const estimatedElo = estimatePerformanceElo(moves, color, calibratedAccuracy, pgnElo);
+  const literalElo = estimateLiteralPerformanceElo(moves, color, purePrecisionAccuracy);
   const referenceElo =
     pgnElo && Number.isFinite(pgnElo) && pgnElo >= 300
       ? Math.round((pgnElo * 0.65 + estimatedElo * 0.35) / 10) * 10
@@ -578,6 +578,9 @@ export function buildPlayerStyleProfile(
     } else if (m.classification === 'brilliant') {
       sharpTacticOpportunities++;
       nonObviousHits += 1.15;
+    } else if (m.classification === 'etude_brilliant') {
+      sharpTacticOpportunities++;
+      nonObviousHits += 1.1;
     } else if (m.classification === 'quiet_move') {
       sharpTacticOpportunities++;
       nonObviousHits += 1.05;
@@ -664,6 +667,7 @@ export function buildPlayerStyleProfile(
       sacSamples++;
       if (m.classification === 'true_brilliant') sacScoreSum += 100;
       else if (m.classification === 'brilliant') sacScoreSum += 95;
+      else if (m.classification === 'etude_brilliant') sacScoreSum += 92;
       else if (m.complexity >= 55 && m.winProbLoss <= 4) sacScoreSum += 68;
       else if (m.san.includes('+') && m.winProbLoss <= 8) sacScoreSum += 62;
       else if (m.classification === 'blunder') sacScoreSum += 26;
@@ -680,7 +684,8 @@ export function buildPlayerStyleProfile(
     if (m.winProbBefore >= 68) {
       conversionSamples++;
       let conv = moveAcc;
-      if (m.classification === 'missed_win') conv = Math.min(conv, 14);
+      if (m.classification === 'etude_brilliant') conv = Math.max(conv, 100);
+      else if (m.classification === 'missed_win') conv = Math.min(conv, 14);
       else if (m.classification === 'blunder') conv = Math.min(conv, 10);
       else if (m.classification === 'mistake') conv = Math.min(conv, 35);
       conversionScoreSum += conv;
@@ -864,6 +869,7 @@ export function buildPlayerStyleProfile(
     calibratedAccuracy,
     opponentAccuracyAvg,
     estimatedElo,
+    literalElo,
     humanityScore,
     phaseAccuracies,
     styleAccuracyOffset,
@@ -905,6 +911,24 @@ export function normalizeStyleProfile(profile: PlayerStyleProfile): PlayerStyleP
   }
 
   const refElo = profile.pgnElo ?? estimatedElo;
+  const fallbackLiteralElo =
+    Math.round(
+      Math.max(
+        400,
+        Math.min(
+          2850,
+          Math.max(
+            estimatedElo,
+            baselineEloFromAccuracy(profile.rawAccuracy || profile.calibratedAccuracy)
+          )
+        )
+      ) / 10
+    ) * 10;
+  const literalElo =
+    typeof profile.literalElo === 'number' && Number.isFinite(profile.literalElo)
+      ? Math.max(400, Math.min(2850, profile.literalElo))
+      : fallbackLiteralElo;
+
   const humanityScore =
     typeof profile.humanityScore === 'number' && Number.isFinite(profile.humanityScore)
       ? profile.humanityScore
@@ -917,6 +941,7 @@ export function normalizeStyleProfile(profile: PlayerStyleProfile): PlayerStyleP
   return {
     ...profile,
     estimatedElo: Math.max(400, Math.min(2850, estimatedElo)),
+    literalElo,
     humanityScore,
     phaseAccuracies: profile.phaseAccuracies || { opening: null, middlegame: null, endgame: null },
     traits: fixedTraits,
@@ -977,6 +1002,9 @@ export function mergeStyleProfiles(
   );
   const estimatedElo =
     Math.round(((existing.estimatedElo * w1 + incoming.estimatedElo * w2) / totalGames) / 10) * 10;
+  const exLit = existing.literalElo ?? existing.estimatedElo;
+  const inLit = incoming.literalElo ?? incoming.estimatedElo;
+  const literalElo = Math.round(((exLit * w1 + inLit * w2) / totalGames) / 10) * 10;
 
   const pgnElo = incoming.pgnElo ?? existing.pgnElo;
 
@@ -1008,6 +1036,7 @@ export function mergeStyleProfiles(
     calibratedAccuracy,
     opponentAccuracyAvg,
     estimatedElo,
+    literalElo,
     humanityScore,
     phaseAccuracies,
     styleAccuracyOffset,

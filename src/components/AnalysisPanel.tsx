@@ -105,6 +105,7 @@ function computeDonutBreakdown(counts: Record<MoveClass, number>): DonutBreakdow
   const goodClasses: MoveClass[] = [
     'true_brilliant',
     'brilliant',
+    'etude_brilliant',
     'tactical_shot',
     'quiet_move',
     'great',
@@ -305,6 +306,7 @@ export const AnalysisPanel: React.FC<AnalysisPanelProps> = ({
     const notableSet = new Set<MoveClass>([
       'true_brilliant',
       'brilliant',
+      'etude_brilliant',
       'tactical_shot',
       'quiet_move',
       'great',
@@ -326,6 +328,7 @@ export const AnalysisPanel: React.FC<AnalysisPanelProps> = ({
       (m) =>
         m.classification === 'true_brilliant' ||
         m.classification === 'brilliant' ||
+        m.classification === 'etude_brilliant' ||
         m.classification === 'tactical_shot' ||
         m.classification === 'quiet_move' ||
         m.classification === 'great' ||
@@ -340,6 +343,7 @@ export const AnalysisPanel: React.FC<AnalysisPanelProps> = ({
       (m) =>
         m.classification === 'true_brilliant' ||
         m.classification === 'brilliant' ||
+        m.classification === 'etude_brilliant' ||
         m.classification === 'tactical_shot' ||
         m.classification === 'quiet_move' ||
         m.classification === 'great' ||
@@ -497,7 +501,7 @@ export const AnalysisPanel: React.FC<AnalysisPanelProps> = ({
                     </div>
                     <div className="text-[11px] text-[var(--text-muted)]">
                       {evaluatedMoves.length > 0
-                        ? 'Оценки Stockfish, !!, ⚡, ◈, ?, разбор'
+                        ? 'Оценки Stockfish, !!, !!✧, ⚡, ◈, ?, разбор'
                         : 'Сначала запустите анализ партии'}
                     </div>
                   </button>
@@ -637,16 +641,22 @@ export const AnalysisPanel: React.FC<AnalysisPanelProps> = ({
                         </button>
                       </div>
 
-                      <div className="flex items-center gap-2 shrink-0">
-                        <div className="px-2.5 py-1 rounded bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-xs font-mono-num">
-                          <span className="text-[var(--text-muted)]">Точность: </span>
+                      <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1 text-xs font-mono-num shrink-0">
+                        <div title="Калиброванная точность ходов в партии">
+                          <span className="text-[var(--text-muted)]">Точность </span>
                           <span className="font-bold text-[var(--text-primary)]">
                             {prof.calibratedAccuracy}%
                           </span>
                         </div>
-                        <div className="px-2.5 py-1 rounded bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-xs font-mono-num">
-                          <span className="text-[var(--text-muted)]">Оцен. Elo: </span>
+                        <div title="Буквальная сила игры в этой партии без привязки к рейтингу PGN">
+                          <span className="text-[var(--text-muted)]">Сила игры </span>
                           <span className="font-bold text-[var(--accent-primary)]">
+                            ~{prof.literalElo ?? prof.estimatedElo}
+                          </span>
+                        </div>
+                        <div title="Реалистичный базовый уровень с учётом PGN и сопротивления (для адаптивных ботов)">
+                          <span className="text-[var(--text-muted)]">База </span>
+                          <span className="font-semibold text-[var(--text-secondary)]">
                             ~{prof.estimatedElo}
                           </span>
                         </div>
@@ -766,16 +776,22 @@ export const AnalysisPanel: React.FC<AnalysisPanelProps> = ({
           {whiteProfile && blackProfile && (
             <div className="px-4 py-2 border-b border-[var(--border-hairline)] bg-[var(--bg-surface-alt)] flex flex-wrap items-center justify-between gap-2 text-xs">
               <div className="flex flex-wrap items-center gap-3 font-mono-num">
-                <span>
+                <span title="Точность · Сила игры (буквальная) / Базовый уровень">
                   <span className="text-[var(--text-muted)]">Б: </span>
                   <span className="font-bold">{whiteProfile.calibratedAccuracy}%</span>{' '}
-                  <span className="text-[var(--text-muted)]">(~{whiteProfile.estimatedElo})</span>
+                  <span className="text-[var(--accent-primary)] font-semibold">
+                    ~{whiteProfile.literalElo ?? whiteProfile.estimatedElo}
+                  </span>
+                  <span className="text-[var(--text-muted)]"> / баз. ~{whiteProfile.estimatedElo}</span>
                 </span>
                 <span aria-hidden="true">·</span>
-                <span>
+                <span title="Точность · Сила игры (буквальная) / Базовый уровень">
                   <span className="text-[var(--text-muted)]">Ч: </span>
                   <span className="font-bold">{blackProfile.calibratedAccuracy}%</span>{' '}
-                  <span className="text-[var(--text-muted)]">(~{blackProfile.estimatedElo})</span>
+                  <span className="text-[var(--accent-primary)] font-semibold">
+                    ~{blackProfile.literalElo ?? blackProfile.estimatedElo}
+                  </span>
+                  <span className="text-[var(--text-muted)]"> / баз. ~{blackProfile.estimatedElo}</span>
                 </span>
               </div>
               <div className="flex items-center gap-3">

@@ -340,7 +340,7 @@ export const BotsPanel: React.FC<BotsPanelProps> = ({
                   <option value="custom">Ручная настройка характеристик</option>
                   {allAvailableProfiles.map((p) => (
                     <option key={p.id} value={p.id}>
-                      {p.playerName} · ~{p.estimatedElo ?? 1200} Elo · {p.calibratedAccuracy}% · {p.title}
+                      {p.playerName} · база ~{p.estimatedElo ?? 1200} Elo · {p.calibratedAccuracy}% · {p.title}
                     </option>
                   ))}
                 </select>
