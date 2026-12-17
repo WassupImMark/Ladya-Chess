@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Bot, Trash2, ChevronDown, ChevronUp, UserCheck } from 'lucide-react';
+import { Bot, Trash2, ChevronDown, ChevronUp, UserCheck, Pencil, Check, X } from 'lucide-react';
 import { PlayerStyleProfile, TraitKey } from '../types/chess';
 import { MOVE_CLASS_META, ORDERED_MOVE_CLASSES } from '../utils/classifications';
 import {
@@ -14,6 +14,11 @@ interface ProfilePanelProps {
   savedProfiles: PlayerStyleProfile[];
   onSaveProfileCumulative: (profile: PlayerStyleProfile) => void;
   onDeleteSavedProfile: (id: string) => void;
+  onRenameProfile: (
+    profile: PlayerStyleProfile,
+    newName: string,
+    target: 'current-w' | 'current-b' | 'saved'
+  ) => void;
   onUseInBot: (profile: PlayerStyleProfile, side: 'w' | 'b') => void;
 }
 
@@ -28,26 +33,83 @@ const ProfileCard: React.FC<{
   profile: PlayerStyleProfile;
   sideLabel: string;
   onSaveCumulative?: () => void;
+  onRename: (newName: string) => void;
   onSendToBot: (side: 'w' | 'b') => void;
   defaultExpanded?: boolean;
-}> = ({ profile, sideLabel, onSaveCumulative, onSendToBot, defaultExpanded = false }) => {
+}> = ({ profile, sideLabel, onSaveCumulative, onRename, onSendToBot, defaultExpanded = false }) => {
   const [expanded, setExpanded] = useState(defaultExpanded);
+  const [isRenaming, setIsRenaming] = useState(false);
+  const [draftName, setDraftName] = useState(profile.playerName);
+
+  const commitRename = () => {
+    const clean = draftName.trim();
+    if (clean && clean !== profile.playerName) {
+      onRename(clean);
+    }
+    setIsRenaming(false);
+  };
 
   return (
     <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-5 space-y-4">
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div className="space-y-1">
-          <div className="text-xs text-[var(--text-muted)]">
-            {sideLabel}
-            <span className="mx-1.5">·</span>
-            <span>{profile.playerName}</span>
+          <div className="flex flex-wrap items-center gap-1.5 text-xs text-[var(--text-muted)]">
+            <span>{sideLabel}</span>
+            <span aria-hidden="true">·</span>
+            {isRenaming ? (
+              <span className="inline-flex items-center gap-1">
+                <input
+                  type="text"
+                  value={draftName}
+                  autoFocus
+                  onChange={(e) => setDraftName(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') commitRename();
+                    if (e.key === 'Escape') {
+                      setDraftName(profile.playerName);
+                      setIsRenaming(false);
+                    }
+                  }}
+                  className="px-2 py-0.5 rounded border border-[var(--accent-primary)] bg-[var(--bg-canvas)] text-xs text-[var(--text-primary)] focus:outline-none w-40"
+                />
+                <button
+                  onClick={commitRename}
+                  className="p-0.5 rounded text-emerald-400 hover:bg-[var(--bg-hover)]"
+                  title="Сохранить имя"
+                >
+                  <Check className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  onClick={() => {
+                    setDraftName(profile.playerName);
+                    setIsRenaming(false);
+                  }}
+                  className="p-0.5 rounded text-[var(--text-muted)] hover:bg-[var(--bg-hover)]"
+                  title="Отмена"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </span>
+            ) : (
+              <button
+                onClick={() => {
+                  setDraftName(profile.playerName);
+                  setIsRenaming(true);
+                }}
+                className="inline-flex items-center gap-1 text-[var(--text-primary)] font-semibold hover:text-[var(--accent-primary)] transition-colors"
+                title="Нажмите, чтобы переименовать игрока"
+              >
+                <span>{profile.playerName}</span>
+                <Pencil className="w-3 h-3 opacity-70" />
+              </button>
+            )}
             {profile.pgnElo && (
               <>
-                <span className="mx-1.5">·</span>
+                <span aria-hidden="true">·</span>
                 <span className="font-mono-num">PGN {profile.pgnElo} Elo</span>
               </>
             )}
-            <span className="mx-1.5">·</span>
+            <span aria-hidden="true">·</span>
             <span className="font-mono-num">Партий: {profile.gamesCount}</span>
           </div>
           <h3 className="text-xl font-bold text-[var(--text-primary)]">{profile.title}</h3>
@@ -220,6 +282,7 @@ export const ProfilePanel: React.FC<ProfilePanelProps> = ({
   savedProfiles,
   onSaveProfileCumulative,
   onDeleteSavedProfile,
+  onRenameProfile,
   onUseInBot,
 }) => {
   return (
@@ -238,6 +301,7 @@ export const ProfilePanel: React.FC<ProfilePanelProps> = ({
             sideLabel="Белые в текущей партии"
             defaultExpanded={true}
             onSaveCumulative={() => onSaveProfileCumulative(currentWhiteProfile)}
+            onRename={(newName) => onRenameProfile(currentWhiteProfile, newName, 'current-w')}
             onSendToBot={(side) => onUseInBot(currentWhiteProfile, side)}
           />
           <ProfileCard
@@ -245,6 +309,7 @@ export const ProfilePanel: React.FC<ProfilePanelProps> = ({
             sideLabel="Чёрные в текущей партии"
             defaultExpanded={false}
             onSaveCumulative={() => onSaveProfileCumulative(currentBlackProfile)}
+            onRename={(newName) => onRenameProfile(currentBlackProfile, newName, 'current-b')}
             onSendToBot={(side) => onUseInBot(currentBlackProfile, side)}
           />
         </div>
@@ -284,6 +349,7 @@ export const ProfilePanel: React.FC<ProfilePanelProps> = ({
                 <ProfileCard
                   profile={p}
                   sideLabel="Накопительный профиль"
+                  onRename={(newName) => onRenameProfile(p, newName, 'saved')}
                   onSendToBot={(side) => onUseInBot(p, side)}
                 />
               </div>

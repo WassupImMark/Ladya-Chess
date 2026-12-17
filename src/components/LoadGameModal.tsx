@@ -8,8 +8,8 @@ import { fetchChessComUserGames, fetchLichessUserGames } from '../services/datab
 interface LoadGameModalProps {
   open: boolean;
   onClose: () => void;
-  onLoadPgn: (pgn: string, title?: string) => void;
-  onLoadFen: (fen: string) => void;
+  onLoadPgn: (pgn: string, title?: string, customNames?: { whiteName?: string; blackName?: string }) => void;
+  onLoadFen: (fen: string, customNames?: { whiteName?: string; blackName?: string }) => void;
 }
 
 export const LoadGameModal: React.FC<LoadGameModalProps> = ({
@@ -20,6 +20,8 @@ export const LoadGameModal: React.FC<LoadGameModalProps> = ({
 }) => {
   const [tab, setTab] = useState<'pgn' | 'player' | 'presets'>('pgn');
   const [textInput, setTextInput] = useState('');
+  const [customWhite, setCustomWhite] = useState('');
+  const [customBlack, setCustomBlack] = useState('');
   const [error, setError] = useState<string | null>(null);
 
   const [platform, setPlatform] = useState<'lichess' | 'chesscom'>('lichess');
@@ -28,6 +30,14 @@ export const LoadGameModal: React.FC<LoadGameModalProps> = ({
   const [playerGames, setPlayerGames] = useState<ImportedPlayerGame[]>([]);
 
   if (!open) return null;
+
+  const customNamesArg =
+    customWhite.trim() || customBlack.trim()
+      ? {
+          whiteName: customWhite.trim() || undefined,
+          blackName: customBlack.trim() || undefined,
+        }
+      : undefined;
 
   const handleLoadText = () => {
     setError(null);
@@ -41,7 +51,7 @@ export const LoadGameModal: React.FC<LoadGameModalProps> = ({
     if (!trimmed.includes('\n') && trimmed.split('/').length === 8) {
       try {
         const c = new Chess(trimmed);
-        onLoadFen(c.fen());
+        onLoadFen(c.fen(), customNamesArg);
         onClose();
         return;
       } catch {
@@ -52,7 +62,7 @@ export const LoadGameModal: React.FC<LoadGameModalProps> = ({
     try {
       const c = new Chess();
       c.loadPgn(trimmed);
-      onLoadPgn(trimmed);
+      onLoadPgn(trimmed, undefined, customNamesArg);
       onClose();
     } catch {
       setError('Не удалось распознать PGN или FEN. Проверьте формат записи.');
@@ -170,10 +180,36 @@ export const LoadGameModal: React.FC<LoadGameModalProps> = ({
               <textarea
                 value={textInput}
                 onChange={(e) => setTextInput(e.target.value)}
-                rows={8}
+                rows={7}
                 placeholder="1. e4 e5 2. Nf3 Nc6 3. Bb5 a6 ... или строка FEN"
                 className="w-full rounded-md border border-[var(--border-strong)] bg-[var(--bg-canvas)] p-3 text-xs font-mono-num text-[var(--text-primary)] focus:outline-none"
               />
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block text-[11px] text-[var(--text-muted)] mb-1">
+                    Имя Белых (необязательно)
+                  </label>
+                  <input
+                    type="text"
+                    value={customWhite}
+                    onChange={(e) => setCustomWhite(e.target.value)}
+                    placeholder="Из заголовка PGN или «Белые»"
+                    className="w-full px-2.5 py-1.5 rounded border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-xs text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent-primary)]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] text-[var(--text-muted)] mb-1">
+                    Имя Чёрных (необязательно)
+                  </label>
+                  <input
+                    type="text"
+                    value={customBlack}
+                    onChange={(e) => setCustomBlack(e.target.value)}
+                    placeholder="Из заголовка PGN или «Чёрные»"
+                    className="w-full px-2.5 py-1.5 rounded border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-xs text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent-primary)]"
+                  />
+                </div>
+              </div>
               <div className="flex justify-end gap-2">
                 <button
                   onClick={onClose}

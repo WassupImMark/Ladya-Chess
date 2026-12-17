@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { FolderOpen, History, Search, Trash2 } from 'lucide-react';
+import { FolderOpen, History, Search, Trash2, Pencil, Check, X, ArrowLeftRight } from 'lucide-react';
 import { EvaluatedMove, MoveClass, SavedGameRecord } from '../types/chess';
 import { MOVE_CLASS_META } from '../utils/classifications';
 import { buildPlayerStyleProfile } from '../utils/styleEngine';
@@ -8,6 +8,16 @@ interface HistoryPanelProps {
   savedGames: SavedGameRecord[];
   onOpenGame: (record: SavedGameRecord) => void;
   onDeleteGame: (id: string) => void;
+  onUpdateGameMeta: (
+    id: string,
+    patch: {
+      title: string;
+      whiteName: string;
+      blackName: string;
+      whiteElo?: number;
+      blackElo?: number;
+    }
+  ) => void;
   onClearHistory: () => void;
   onGoToAnalysis: () => void;
 }
@@ -73,12 +83,46 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
   savedGames,
   onOpenGame,
   onDeleteGame,
+  onUpdateGameMeta,
   onClearHistory,
   onGoToAnalysis,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [filter, setFilter] = useState<HistoryFilter>('all');
   const [confirmClear, setConfirmClear] = useState(false);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [draftTitle, setDraftTitle] = useState('');
+  const [draftWhite, setDraftWhite] = useState('');
+  const [draftBlack, setDraftBlack] = useState('');
+  const [draftWhiteElo, setDraftWhiteElo] = useState('');
+  const [draftBlackElo, setDraftBlackElo] = useState('');
+
+  const startEdit = (record: SavedGameRecord) => {
+    setEditingId(record.id);
+    setDraftTitle(record.title);
+    setDraftWhite(record.whiteName);
+    setDraftBlack(record.blackName);
+    setDraftWhiteElo(record.whiteElo ? String(record.whiteElo) : '');
+    setDraftBlackElo(record.blackElo ? String(record.blackElo) : '');
+  };
+
+  const commitEdit = (id: string) => {
+    const parseElo = (s: string) => {
+      const n = parseInt(s.trim(), 10);
+      return Number.isFinite(n) && n > 0 ? n : undefined;
+    };
+    const whiteName = draftWhite.trim() || 'Белые';
+    const blackName = draftBlack.trim() || 'Чёрные';
+    const title = draftTitle.trim() || `${whiteName} — ${blackName}`;
+    onUpdateGameMeta(id, {
+      title,
+      whiteName,
+      blackName,
+      whiteElo: parseElo(draftWhiteElo),
+      blackElo: parseElo(draftBlackElo),
+    });
+    setEditingId(null);
+  };
 
   const enrichedGames = useMemo(() => {
     return savedGames.map((g) => {
@@ -323,6 +367,20 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
                         Открыть
                       </button>
                       <button
+                        onClick={() =>
+                          editingId === record.id ? setEditingId(null) : startEdit(record)
+                        }
+                        className={`p-1.5 rounded border transition-colors ${
+                          editingId === record.id
+                            ? 'border-[var(--accent-primary)] bg-[var(--accent-soft)] text-[var(--accent-primary)]'
+                            : 'border-[var(--border-hairline)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                        }`}
+                        title="Изменить имена, Elo и название"
+                        aria-label="Переименовать партию"
+                      >
+                        <Pencil className="w-3.5 h-3.5" />
+                      </button>
+                      <button
                         onClick={() => onDeleteGame(record.id)}
                         className="p-1.5 rounded border border-[var(--border-hairline)] bg-[var(--bg-surface)] hover:bg-red-500/15 hover:text-red-400 hover:border-red-500/30 text-[var(--text-muted)] transition-colors"
                         title="Удалить партию из истории"
@@ -332,6 +390,90 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
                       </button>
                     </div>
                   </div>
+
+                  {editingId === record.id && (
+                    <div
+                      className="p-3 rounded border border-[var(--accent-primary)]/40 bg-[var(--bg-canvas)] space-y-2"
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') commitEdit(record.id);
+                        if (e.key === 'Escape') setEditingId(null);
+                      }}
+                    >
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            type="text"
+                            value={draftWhite}
+                            onChange={(e) => setDraftWhite(e.target.value)}
+                            placeholder="Белые"
+                            className="flex-1 min-w-0 px-2 py-1 rounded border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-xs text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent-primary)]"
+                          />
+                          <input
+                            type="number"
+                            value={draftWhiteElo}
+                            onChange={(e) => setDraftWhiteElo(e.target.value)}
+                            placeholder="Elo"
+                            className="w-16 px-2 py-1 rounded border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-xs font-mono-num text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent-primary)]"
+                          />
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            type="text"
+                            value={draftBlack}
+                            onChange={(e) => setDraftBlack(e.target.value)}
+                            placeholder="Чёрные"
+                            className="flex-1 min-w-0 px-2 py-1 rounded border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-xs text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent-primary)]"
+                          />
+                          <input
+                            type="number"
+                            value={draftBlackElo}
+                            onChange={(e) => setDraftBlackElo(e.target.value)}
+                            placeholder="Elo"
+                            className="w-16 px-2 py-1 rounded border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-xs font-mono-num text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent-primary)]"
+                          />
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <input
+                          type="text"
+                          value={draftTitle}
+                          onChange={(e) => setDraftTitle(e.target.value)}
+                          placeholder="Название партии"
+                          className="flex-1 min-w-[180px] px-2 py-1 rounded border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-xs text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent-primary)]"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setDraftWhite(draftBlack);
+                            setDraftBlack(draftWhite);
+                            setDraftWhiteElo(draftBlackElo);
+                            setDraftBlackElo(draftWhiteElo);
+                          }}
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded border border-[var(--border-hairline)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] text-[11px] text-[var(--text-secondary)] whitespace-nowrap"
+                          title="Поменять Белых и Чёрных местами"
+                        >
+                          <ArrowLeftRight className="w-3 h-3" />
+                          Местами
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => commitEdit(record.id)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] text-white text-xs font-semibold whitespace-nowrap"
+                        >
+                          <Check className="w-3 h-3" />
+                          Сохранить
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setEditingId(null)}
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded border border-[var(--border-hairline)] text-xs text-[var(--text-muted)] hover:bg-[var(--bg-hover)] whitespace-nowrap"
+                        >
+                          <X className="w-3 h-3" />
+                          Отмена
+                        </button>
+                      </div>
+                    </div>
+                  )}
 
                   {/* Players + Elo + Accuracy + Class Symbols */}
                   <div className="pt-2 border-t border-[var(--border-hairline)] grid grid-cols-1 gap-1.5 text-xs">

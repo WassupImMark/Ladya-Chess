@@ -2,14 +2,17 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Chess } from 'chess.js';
 import {
   ArrowUpDown,
+  ArrowLeftRight,
   Copy,
   Check,
+  Pencil,
   SlidersHorizontal,
   Volume2,
   VolumeX,
   BookOpen,
   GitBranch,
   Undo2,
+  X,
 } from 'lucide-react';
 import {
   ActiveTab,
@@ -130,6 +133,15 @@ export default function App() {
     result: '1-0',
   }));
   const [currentPly, setCurrentPly] = useState<number>(0);
+  const [activeSavedGameId, setActiveSavedGameId] = useState<string | null>(null);
+
+  // Quick inline player/title editor state
+  const [editingMetaOpen, setEditingMetaOpen] = useState(false);
+  const [draftMetaTitle, setDraftMetaTitle] = useState('');
+  const [draftMetaWhite, setDraftMetaWhite] = useState('');
+  const [draftMetaBlack, setDraftMetaBlack] = useState('');
+  const [draftMetaWhiteElo, setDraftMetaWhiteElo] = useState('');
+  const [draftMetaBlackElo, setDraftMetaBlackElo] = useState('');
 
   // Variation branch state (non-destructive exploration)
   const [variationAnchorPly, setVariationAnchorPly] = useState<number | null>(null);
@@ -431,15 +443,21 @@ export default function App() {
   }, []);
 
   const handleLoadPgn = useCallback(
-    (pgn: string, customTitle?: string) => {
+    (
+      pgn: string,
+      customTitle?: string,
+      customNames?: { whiteName?: string; blackName?: string }
+    ) => {
       stopRunningAnalysis();
       exitVariation();
       setBotConfig((b) => ({ ...b, enabledWhite: false, enabledBlack: false }));
       setBookStatusMessage(null);
+      setActiveSavedGameId(null);
+      setEditingMetaOpen(false);
       try {
         const { nodes, headers, initialFen: startFen } = buildNodesFromChess(null, pgn);
-        const wName = headers['White'] || 'Белые';
-        const bName = headers['Black'] || 'Чёрные';
+        const wName = customNames?.whiteName || headers['White'] || 'Белые';
+        const bName = customNames?.blackName || headers['Black'] || 'Чёрные';
         setInitialFen(startFen);
         setMoves(nodes);
         setCurrentPly(nodes.length);
@@ -447,7 +465,10 @@ export default function App() {
         setCurrentWhiteProfile(null);
         setCurrentBlackProfile(null);
         setGameMeta({
-          title: customTitle || headers['Event'] || `${wName} — ${bName}`,
+          title:
+            customTitle ||
+            headers['Event'] ||
+            (customNames?.whiteName || customNames?.blackName ? `${wName} — ${bName}` : `${wName} — ${bName}`),
           whiteName: wName,
           blackName: bName,
           whiteElo: headers['WhiteElo'] ? parseInt(headers['WhiteElo'], 10) : undefined,
@@ -465,21 +486,28 @@ export default function App() {
   );
 
   const handleLoadFen = useCallback(
-    (fen: string) => {
+    (fen: string, customNames?: { whiteName?: string; blackName?: string }) => {
       stopRunningAnalysis();
       exitVariation();
       setBotConfig((b) => ({ ...b, enabledWhite: false, enabledBlack: false }));
       setBookStatusMessage(null);
+      setActiveSavedGameId(null);
+      setEditingMetaOpen(false);
       setInitialFen(fen);
       setMoves([]);
       setCurrentPly(0);
       setEvaluatedMoves([]);
       setCurrentWhiteProfile(null);
       setCurrentBlackProfile(null);
+      const wName = customNames?.whiteName || 'Белые';
+      const bName = customNames?.blackName || 'Чёрные';
       setGameMeta({
-        title: 'Пользовательская позиция (FEN)',
-        whiteName: 'Белые',
-        blackName: 'Чёрные',
+        title:
+          customNames?.whiteName || customNames?.blackName
+            ? `${wName} — ${bName}`
+            : 'Пользовательская позиция (FEN)',
+        whiteName: wName,
+        blackName: bName,
         result: '*',
       });
     },
@@ -826,6 +854,7 @@ export default function App() {
           whiteProfile: wProf,
           blackProfile: bProf,
         };
+        setActiveSavedGameId(record.id);
         setSavedGames((prev) => {
           const next = [record, ...prev].slice(0, 30);
           saveGames(next);
@@ -864,8 +893,159 @@ export default function App() {
     });
   };
 
+  const handleUpdateSavedGameMeta = (
+    id: string,
+    patch: {
+      title: string;
+      whiteName: string;
+      blackName: string;
+      whiteElo?: number;
+      blackElo?: number;
+    }
+  ) => {
+    setSavedGames((prev) => {
+      const next = prev.map((g) => {
+        if (g.id !== id) return g;
+        return {
+          ...g,
+          title: patch.title,
+          whiteName: patch.whiteName,
+          blackName: patch.blackName,
+          whiteElo: patch.whiteElo,
+          blackElo: patch.blackElo,
+          whiteProfile: g.whiteProfile
+            ? { ...g.whiteProfile, playerName: patch.whiteName, pgnElo: patch.whiteElo }
+            : undefined,
+          blackProfile: g.blackProfile
+            ? { ...g.blackProfile, playerName: patch.blackName, pgnElo: patch.blackElo }
+            : undefined,
+        };
+      });
+      saveGames(next);
+      return next;
+    });
+
+    if (activeSavedGameId === id) {
+      setGameMeta((prev) => ({
+        ...prev,
+        title: patch.title,
+        whiteName: patch.whiteName,
+        blackName: patch.blackName,
+        whiteElo: patch.whiteElo,
+        blackElo: patch.blackElo,
+      }));
+      setCurrentWhiteProfile((p) =>
+        p ? { ...p, playerName: patch.whiteName, pgnElo: patch.whiteElo } : null
+      );
+      setCurrentBlackProfile((p) =>
+        p ? { ...p, playerName: patch.blackName, pgnElo: patch.blackElo } : null
+      );
+    }
+  };
+
+  const handleUpdateActiveGameMeta = (patch: {
+    title: string;
+    whiteName: string;
+    blackName: string;
+    whiteElo?: number;
+    blackElo?: number;
+  }) => {
+    setGameMeta((prev) => ({
+      ...prev,
+      title: patch.title,
+      whiteName: patch.whiteName,
+      blackName: patch.blackName,
+      whiteElo: patch.whiteElo,
+      blackElo: patch.blackElo,
+    }));
+    setCurrentWhiteProfile((p) =>
+      p ? { ...p, playerName: patch.whiteName, pgnElo: patch.whiteElo } : null
+    );
+    setCurrentBlackProfile((p) =>
+      p ? { ...p, playerName: patch.blackName, pgnElo: patch.blackElo } : null
+    );
+    if (activeSavedGameId) {
+      handleUpdateSavedGameMeta(activeSavedGameId, patch);
+    }
+  };
+
+  const handleRenameProfile = (
+    profile: PlayerStyleProfile,
+    newName: string,
+    target: 'current-w' | 'current-b' | 'saved'
+  ) => {
+    const clean = newName.trim();
+    if (!clean) return;
+    if (target === 'current-w') {
+      handleUpdateActiveGameMeta({
+        title: gameMeta.title,
+        whiteName: clean,
+        blackName: gameMeta.blackName,
+        whiteElo: gameMeta.whiteElo,
+        blackElo: gameMeta.blackElo,
+      });
+      return;
+    }
+    if (target === 'current-b') {
+      handleUpdateActiveGameMeta({
+        title: gameMeta.title,
+        whiteName: gameMeta.whiteName,
+        blackName: clean,
+        whiteElo: gameMeta.whiteElo,
+        blackElo: gameMeta.blackElo,
+      });
+      return;
+    }
+    setSavedProfiles((prev) => {
+      const next = prev.map((p) =>
+        p.id === profile.id ? { ...p, playerName: clean, updatedAt: Date.now() } : p
+      );
+      saveProfiles(next);
+      return next;
+    });
+  };
+
+  const openMetaEditor = () => {
+    setDraftMetaTitle(gameMeta.title);
+    setDraftMetaWhite(gameMeta.whiteName);
+    setDraftMetaBlack(gameMeta.blackName);
+    setDraftMetaWhiteElo(gameMeta.whiteElo ? String(gameMeta.whiteElo) : '');
+    setDraftMetaBlackElo(gameMeta.blackElo ? String(gameMeta.blackElo) : '');
+    setEditingMetaOpen((v) => !v);
+  };
+
+  const commitMetaEditor = () => {
+    const parseElo = (s: string) => {
+      const n = parseInt(s.trim(), 10);
+      return Number.isFinite(n) && n > 0 ? n : undefined;
+    };
+    const whiteName = draftMetaWhite.trim() || 'Белые';
+    const blackName = draftMetaBlack.trim() || 'Чёрные';
+    const title = draftMetaTitle.trim() || `${whiteName} — ${blackName}`;
+    handleUpdateActiveGameMeta({
+      title,
+      whiteName,
+      blackName,
+      whiteElo: parseElo(draftMetaWhiteElo),
+      blackElo: parseElo(draftMetaBlackElo),
+    });
+    setEditingMetaOpen(false);
+  };
+
   const handleOpenSavedGame = (record: SavedGameRecord) => {
-    handleLoadPgn(record.pgn, record.title);
+    handleLoadPgn(record.pgn, record.title, {
+      whiteName: record.whiteName,
+      blackName: record.blackName,
+    });
+    setActiveSavedGameId(record.id);
+    setGameMeta((prev) => ({
+      ...prev,
+      title: record.title,
+      whiteName: record.whiteName,
+      blackName: record.blackName,
+      whiteElo: record.whiteElo ?? prev.whiteElo,
+      blackElo: record.blackElo ?? prev.blackElo,
+    }));
     setEvaluatedMoves(record.evaluatedMoves);
     setCurrentWhiteProfile(record.whiteProfile || null);
     setCurrentBlackProfile(record.blackProfile || null);
@@ -873,6 +1053,7 @@ export default function App() {
   };
 
   const handleDeleteSavedGame = (id: string) => {
+    if (activeSavedGameId === id) setActiveSavedGameId(null);
     setSavedGames((prev) => {
       const next = prev.filter((g) => g.id !== id);
       saveGames(next);
@@ -881,6 +1062,7 @@ export default function App() {
   };
 
   const handleClearHistory = () => {
+    setActiveSavedGameId(null);
     setSavedGames([]);
     saveGames([]);
   };
@@ -1135,16 +1317,35 @@ export default function App() {
               {gameMeta.title}
             </span>
             <span aria-hidden="true">·</span>
-            <span>
-              {gameMeta.whiteName}
-              {gameMeta.whiteElo ? ` (${gameMeta.whiteElo})` : ''} — {gameMeta.blackName}
-              {gameMeta.blackElo ? ` (${gameMeta.blackElo})` : ''}
-            </span>
+            <button
+              onClick={openMetaEditor}
+              className="inline-flex items-center gap-1.5 hover:text-[var(--text-primary)] transition-colors text-left"
+              title="Изменить имена игроков, Elo и название партии"
+            >
+              <span>
+                {gameMeta.whiteName}
+                {gameMeta.whiteElo ? ` (${gameMeta.whiteElo})` : ''} — {gameMeta.blackName}
+                {gameMeta.blackElo ? ` (${gameMeta.blackElo})` : ''}
+              </span>
+              <Pencil className="w-3 h-3 text-[var(--text-muted)] shrink-0" />
+            </button>
             <span aria-hidden="true">·</span>
             <span className="font-mono-num">{gameOverLabel || gameMeta.result}</span>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <button
+              onClick={openMetaEditor}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded border text-xs whitespace-nowrap transition-colors ${
+                editingMetaOpen
+                  ? 'border-[var(--accent-primary)] bg-[var(--accent-soft)] text-[var(--text-primary)]'
+                  : 'border-[var(--border-hairline)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)]'
+              }`}
+              title="Быстро изменить имена, рейтинг и название партии"
+            >
+              <Pencil className="w-3.5 h-3.5" />
+              Имена
+            </button>
 
             <button
               onClick={() => setOrientation((o) => (o === 'w' ? 'b' : 'w'))}
@@ -1187,6 +1388,84 @@ export default function App() {
             </button>
           </div>
         </div>
+
+        {/* Inline Quick Player & Title Editor */}
+        {editingMetaOpen && (
+          <div
+            className="border-t border-[var(--border-hairline)] bg-[var(--bg-surface)]"
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') commitMetaEditor();
+              if (e.key === 'Escape') setEditingMetaOpen(false);
+            }}
+          >
+            <div className="max-w-[1440px] mx-auto px-4 sm:px-6 py-2.5 flex flex-wrap items-center gap-2 text-xs">
+              <input
+                type="text"
+                value={draftMetaWhite}
+                onChange={(e) => setDraftMetaWhite(e.target.value)}
+                placeholder="Имя Белых"
+                className="w-36 sm:w-44 px-2.5 py-1.5 rounded border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent-primary)]"
+              />
+              <input
+                type="number"
+                value={draftMetaWhiteElo}
+                onChange={(e) => setDraftMetaWhiteElo(e.target.value)}
+                placeholder="Elo Б"
+                className="w-20 px-2 py-1.5 rounded border border-[var(--border-hairline)] bg-[var(--bg-canvas)] font-mono-num text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent-primary)]"
+              />
+              <button
+                type="button"
+                onClick={() => {
+                  setDraftMetaWhite(draftMetaBlack);
+                  setDraftMetaBlack(draftMetaWhite);
+                  setDraftMetaWhiteElo(draftMetaBlackElo);
+                  setDraftMetaBlackElo(draftMetaWhiteElo);
+                }}
+                className="p-1.5 rounded border border-[var(--border-hairline)] bg-[var(--bg-surface-alt)] hover:bg-[var(--bg-hover)] text-[var(--text-secondary)]"
+                title="Поменять Белых и Чёрных местами"
+              >
+                <ArrowLeftRight className="w-3.5 h-3.5" />
+              </button>
+              <input
+                type="text"
+                value={draftMetaBlack}
+                onChange={(e) => setDraftMetaBlack(e.target.value)}
+                placeholder="Имя Чёрных"
+                className="w-36 sm:w-44 px-2.5 py-1.5 rounded border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent-primary)]"
+              />
+              <input
+                type="number"
+                value={draftMetaBlackElo}
+                onChange={(e) => setDraftMetaBlackElo(e.target.value)}
+                placeholder="Elo Ч"
+                className="w-20 px-2 py-1.5 rounded border border-[var(--border-hairline)] bg-[var(--bg-canvas)] font-mono-num text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent-primary)]"
+              />
+              <input
+                type="text"
+                value={draftMetaTitle}
+                onChange={(e) => setDraftMetaTitle(e.target.value)}
+                placeholder="Название партии"
+                className="flex-1 min-w-[160px] px-2.5 py-1.5 rounded border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent-primary)]"
+              />
+              <button
+                type="button"
+                onClick={commitMetaEditor}
+                className="inline-flex items-center gap-1 px-3 py-1.5 rounded bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] text-white font-semibold whitespace-nowrap"
+              >
+                <Check className="w-3.5 h-3.5" />
+                Сохранить
+              </button>
+              <button
+                type="button"
+                onClick={() => setEditingMetaOpen(false)}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded border border-[var(--border-hairline)] text-[var(--text-muted)] hover:bg-[var(--bg-hover)] whitespace-nowrap"
+              >
+                <X className="w-3.5 h-3.5" />
+                Отмена
+              </button>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Main Studio Grid */}
@@ -1197,9 +1476,13 @@ export default function App() {
             {/* Top Player Strip */}
             <div className="flex items-center justify-between px-1 text-xs">
               <div className="flex items-center gap-2 min-w-0">
-                <span className="font-semibold truncate">
+                <button
+                  onClick={openMetaEditor}
+                  className="font-semibold truncate hover:text-[var(--accent-primary)] transition-colors text-left"
+                  title="Нажмите, чтобы изменить имя игрока"
+                >
                   {orientation === 'w' ? gameMeta.blackName : gameMeta.whiteName}
-                </span>
+                </button>
                 {(orientation === 'w' ? gameMeta.blackElo : gameMeta.whiteElo) && (
                   <span className="font-mono-num text-[var(--text-muted)]">
                     {orientation === 'w' ? gameMeta.blackElo : gameMeta.whiteElo}
@@ -1246,9 +1529,13 @@ export default function App() {
             {/* Bottom Player Strip */}
             <div className="flex items-center justify-between px-1 text-xs">
               <div className="flex items-center gap-2 min-w-0">
-                <span className="font-semibold truncate">
+                <button
+                  onClick={openMetaEditor}
+                  className="font-semibold truncate hover:text-[var(--accent-primary)] transition-colors text-left"
+                  title="Нажмите, чтобы изменить имя игрока"
+                >
                   {orientation === 'w' ? gameMeta.whiteName : gameMeta.blackName}
-                </span>
+                </button>
                 {(orientation === 'w' ? gameMeta.whiteElo : gameMeta.blackElo) && (
                   <span className="font-mono-num text-[var(--text-muted)]">
                     {orientation === 'w' ? gameMeta.whiteElo : gameMeta.blackElo}
@@ -1346,6 +1633,7 @@ export default function App() {
                 savedGames={savedGames}
                 onOpenGame={handleOpenSavedGame}
                 onDeleteGame={handleDeleteSavedGame}
+                onUpdateGameMeta={handleUpdateSavedGameMeta}
                 onClearHistory={handleClearHistory}
                 onGoToAnalysis={() => setActiveTab('analysis')}
               />
@@ -1358,6 +1646,7 @@ export default function App() {
                 savedProfiles={savedProfiles}
                 onSaveProfileCumulative={handleSaveProfileCumulative}
                 onDeleteSavedProfile={handleDeleteSavedProfile}
+                onRenameProfile={handleRenameProfile}
                 onUseInBot={handleUseProfileInBot}
               />
             )}
@@ -1418,12 +1707,12 @@ export default function App() {
       <LoadGameModal
         open={loadModalOpen}
         onClose={() => setLoadModalOpen(false)}
-        onLoadPgn={(pgn, title) => {
-          handleLoadPgn(pgn, title);
+        onLoadPgn={(pgn, title, customNames) => {
+          handleLoadPgn(pgn, title, customNames);
           setActiveTab('analysis');
         }}
-        onLoadFen={(fen) => {
-          handleLoadFen(fen);
+        onLoadFen={(fen, customNames) => {
+          handleLoadFen(fen, customNames);
           setActiveTab('analysis');
         }}
       />
