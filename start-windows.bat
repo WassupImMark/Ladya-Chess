@@ -33,7 +33,7 @@ if exist "node_modules" (
 
 if "%NEED_INSTALL%"=="1" (
   echo [*] Installing/updating dependencies...
-  call npm install
+  call npm install --legacy-peer-deps
   if errorlevel 1 (
     echo [!] npm install failed.
     pause
