@@ -12,10 +12,12 @@ import {
   BookOpen,
   GitBranch,
   Undo2,
+  ArrowUpRight,
   X,
 } from 'lucide-react';
 import {
   ActiveTab,
+  AnalysisMode,
   AnalysisQueueItem,
   AppSettings,
   BotConfig,
@@ -24,11 +26,13 @@ import {
   EvaluatedMove,
   PlayerStyleProfile,
   SavedGameRecord,
+  SavedSideBranch,
   TraitKey,
   VariationNode,
 } from './types/chess';
 import { SAMPLE_GAMES } from './data/sampleGames';
 import {
+  hydrateStorageFromIndexedDb,
   loadDbConfig,
   loadSavedGames,
   loadSavedProfiles,
@@ -157,12 +161,14 @@ export default function App() {
   const [draftMetaWhiteElo, setDraftMetaWhiteElo] = useState('');
   const [draftMetaBlackElo, setDraftMetaBlackElo] = useState('');
 
-  // Variation branch state (non-destructive exploration)
+  // Variation branch state (non-destructive exploration + saved branches)
   const [variationAnchorPly, setVariationAnchorPly] = useState<number | null>(null);
   const [variationMoves, setVariationMoves] = useState<VariationNode[]>([]);
   const [variationStep, setVariationStep] = useState<number>(0);
   const [variationEvals, setVariationEvals] = useState<Record<number, EvaluatedMove>>({});
   const [isEvaluatingVariationMove, setIsEvaluatingVariationMove] = useState<boolean>(false);
+  const [sideBranches, setSideBranches] = useState<SavedSideBranch[]>([]);
+  const [activeVariationBranchId, setActiveVariationBranchId] = useState<string | null>(null);
   const variationTokenRef = useRef<number>(0);
 
   // Analysis state
@@ -180,14 +186,21 @@ export default function App() {
 
   useEffect(() => {
     let active = true;
+    hydrateStorageFromIndexedDb().then((res) => {
+      if (!active) return;
+      setSavedGames(res.savedGames);
+      setSavedProfiles(res.profiles);
+    });
+    void analysisQueueService.hydrateQueue();
     stockfishService.getNativeStatus().then((st) => {
       if (!active) return;
       setNativeEngineAvailable(st.available);
       setNativeEngineName(st.engineName);
-      if (st.available && (settings.nativeThreads || settings.nativeHashMb)) {
+      if (st.available && (settings.nativeThreads || settings.nativeHashMb || settings.workerPoolSize)) {
         stockfishService.configureNativeEngine(
           settings.nativeThreads,
-          settings.nativeHashMb
+          settings.nativeHashMb,
+          settings.workerPoolSize
         );
       }
     });
@@ -195,6 +208,12 @@ export default function App() {
       active = false;
     };
   }, []);
+
+  useEffect(() => {
+    if (settings.workerPoolSize) {
+      stockfishService.setWasmPoolSize(settings.workerPoolSize);
+    }
+  }, [settings.workerPoolSize]);
 
   // Profiles computed from evaluatedMoves
   const [currentWhiteProfile, setCurrentWhiteProfile] = useState<PlayerStyleProfile | null>(null);
@@ -217,6 +236,8 @@ export default function App() {
     enableTunnelVision: true,
     useOpeningBookFromDb: false,
     bookMoveMode: 'most_popular',
+    usePlayerOpeningMemory: true,
+    openingSharpeningPower: 2.2,
     moveDelayMs: 550,
   });
   const [isBotThinking, setIsBotThinking] = useState(false);
@@ -434,6 +455,7 @@ export default function App() {
     setVariationMoves([]);
     setVariationStep(0);
     setVariationEvals({});
+    setActiveVariationBranchId(null);
   }, []);
 
   // Keyboard navigation
@@ -489,6 +511,7 @@ export default function App() {
     ) => {
       stopRunningAnalysis();
       exitVariation();
+      setSideBranches([]);
       setBotConfig((b) => ({ ...b, enabledWhite: false, enabledBlack: false }));
       setBookStatusMessage(null);
       setActiveSavedGameId(null);
@@ -528,6 +551,7 @@ export default function App() {
     (fen: string, customNames?: { whiteName?: string; blackName?: string }) => {
       stopRunningAnalysis();
       exitVariation();
+      setSideBranches([]);
       setBotConfig((b) => ({ ...b, enabledWhite: false, enabledBlack: false }));
       setBookStatusMessage(null);
       setActiveSavedGameId(null);
@@ -815,6 +839,279 @@ export default function App() {
     [initialFen, moves, evaluatedMoves, gameMeta]
   );
 
+  const persistSideBranchesToActiveGame = useCallback(
+    (nextBranches: SavedSideBranch[]) => {
+      if (!activeSavedGameId) return;
+      setSavedGames((prev) => {
+        const next = prev.map((g) =>
+          g.id === activeSavedGameId ? { ...g, sideBranches: nextBranches } : g
+        );
+        saveGames(next);
+        return next;
+      });
+    },
+    [activeSavedGameId]
+  );
+
+  const buildPgnForLine = useCallback(
+    (lineMoves: DisplayMoveNode[], customTitle?: string) => {
+      const chess = new Chess(initialFen);
+      chess.setHeader('Event', customTitle || gameMeta.title);
+      chess.setHeader('White', gameMeta.whiteName);
+      chess.setHeader('Black', gameMeta.blackName);
+      if (gameMeta.whiteElo) chess.setHeader('WhiteElo', String(gameMeta.whiteElo));
+      if (gameMeta.blackElo) chess.setHeader('BlackElo', String(gameMeta.blackElo));
+      chess.setHeader('Result', gameMeta.result || '*');
+      for (const m of lineMoves) {
+        chess.move({ from: m.from, to: m.to, promotion: m.uci[4] });
+      }
+      return chess.pgn();
+    },
+    [initialFen, gameMeta]
+  );
+
+  const handleReturnFromVariationSaveBranch = useCallback(() => {
+    if (variationAnchorPly === null || variationMoves.length === 0) {
+      exitVariation();
+      return;
+    }
+    const first = variationMoves[0];
+    const branchId = activeVariationBranchId || `branch-${Date.now()}`;
+    const newBranch: SavedSideBranch = {
+      id: branchId,
+      label: `${first.moveNumber}${first.color === 'w' ? '.' : '...'} ${first.san}`,
+      anchorPly: variationAnchorPly,
+      moves: [...variationMoves],
+      evals: { ...variationEvals },
+      createdAt: Date.now(),
+    };
+    setSideBranches((prev) => {
+      const exists = prev.some((b) => b.id === branchId);
+      const next = exists ? prev.map((b) => (b.id === branchId ? newBranch : b)) : [newBranch, ...prev];
+      persistSideBranchesToActiveGame(next);
+      return next;
+    });
+    setCurrentPly(variationAnchorPly);
+    exitVariation();
+  }, [
+    variationAnchorPly,
+    variationMoves,
+    variationEvals,
+    activeVariationBranchId,
+    persistSideBranchesToActiveGame,
+    exitVariation,
+  ]);
+
+  const handleSaveVariationAsGame = useCallback(() => {
+    if (variationAnchorPly === null || variationMoves.length === 0) return;
+    const prefix = moves.slice(0, variationAnchorPly);
+    const tail: DisplayMoveNode[] = variationMoves.map((vn) => ({
+      ply: variationAnchorPly + vn.plyInBranch,
+      moveNumber: vn.moveNumber,
+      color: vn.color,
+      san: vn.san,
+      uci: vn.uci,
+      from: vn.from,
+      to: vn.to,
+      fenBefore: vn.fenBefore,
+      fenAfter: vn.fenAfter,
+    }));
+    const fullLine = [...prefix, ...tail];
+    const first = variationMoves[0];
+    const title = `${gameMeta.title} (вариант ${first.moveNumber}${first.color === 'w' ? '.' : '...'} ${first.san})`;
+    const varEvalsList: EvaluatedMove[] = [];
+    for (const em of evaluatedMoves) {
+      if (em.ply <= variationAnchorPly) varEvalsList.push(em);
+    }
+    for (const vn of variationMoves) {
+      const ve = variationEvals[vn.plyInBranch];
+      if (ve) {
+        varEvalsList.push({ ...ve, ply: variationAnchorPly + vn.plyInBranch });
+      }
+    }
+    const record: SavedGameRecord = {
+      id: `game-var-${Date.now()}`,
+      title,
+      whiteName: gameMeta.whiteName,
+      blackName: gameMeta.blackName,
+      whiteElo: gameMeta.whiteElo,
+      blackElo: gameMeta.blackElo,
+      opening: gameMeta.opening,
+      result: '*',
+      pgn: buildPgnForLine(fullLine, title),
+      createdAt: Date.now(),
+      targetDepth: settings.analysisDepth,
+      evaluatedMoves: varEvalsList,
+    };
+    setSavedGames((prev) => {
+      const next = [record, ...prev];
+      saveGames(next);
+      return next;
+    });
+  }, [
+    variationAnchorPly,
+    variationMoves,
+    moves,
+    gameMeta,
+    evaluatedMoves,
+    variationEvals,
+    buildPgnForLine,
+    settings.analysisDepth,
+  ]);
+
+  const handlePromoteVariation = useCallback(() => {
+    if (variationAnchorPly === null || variationMoves.length === 0) return;
+    const anchor = variationAnchorPly;
+    const oldMoves = [...moves];
+    const oldEvals = [...evaluatedMoves];
+
+    // 1. Save the old main line as a separate game in History
+    const oldTitle = `${gameMeta.title} (исходная линия)`;
+    const oldGameRecord: SavedGameRecord = {
+      id: `game-old-${Date.now()}`,
+      title: oldTitle,
+      whiteName: gameMeta.whiteName,
+      blackName: gameMeta.blackName,
+      whiteElo: gameMeta.whiteElo,
+      blackElo: gameMeta.blackElo,
+      opening: gameMeta.opening,
+      result: gameMeta.result,
+      pgn: buildPgnForLine(oldMoves, oldTitle),
+      createdAt: Date.now(),
+      targetDepth: settings.analysisDepth,
+      evaluatedMoves: oldEvals,
+      whiteProfile: currentWhiteProfile || undefined,
+      blackProfile: currentBlackProfile || undefined,
+      sideBranches,
+    };
+
+    // 2. Preserve the old main line's continuation after `anchor` as a saved side branch in the new line
+    const oldTail = oldMoves.slice(anchor);
+    let nextBranches = sideBranches.filter((b) => b.id !== activeVariationBranchId);
+    if (oldTail.length > 0) {
+      const oldBranchEvals: Record<number, EvaluatedMove> = {};
+      for (const em of oldEvals) {
+        if (em.ply > anchor) {
+          oldBranchEvals[em.ply - anchor] = em;
+        }
+      }
+      const oldTailBranch: SavedSideBranch = {
+        id: `branch-old-${Date.now()}`,
+        label: `Исх. ${oldTail[0].moveNumber}${oldTail[0].color === 'w' ? '.' : '...'} ${oldTail[0].san}`,
+        anchorPly: anchor,
+        moves: oldTail.map((m, idx) => ({
+          plyInBranch: idx + 1,
+          moveNumber: m.moveNumber,
+          color: m.color,
+          san: m.san,
+          uci: m.uci,
+          from: m.from,
+          to: m.to,
+          fenBefore: m.fenBefore,
+          fenAfter: m.fenAfter,
+        })),
+        evals: oldBranchEvals,
+        createdAt: Date.now(),
+      };
+      nextBranches = [oldTailBranch, ...nextBranches];
+    }
+
+    // 3. Promote variationMoves to the new main line
+    const promotedNodes: DisplayMoveNode[] = variationMoves.map((vn) => ({
+      ply: anchor + vn.plyInBranch,
+      moveNumber: vn.moveNumber,
+      color: vn.color,
+      san: vn.san,
+      uci: vn.uci,
+      from: vn.from,
+      to: vn.to,
+      fenBefore: vn.fenBefore,
+      fenAfter: vn.fenAfter,
+    }));
+    const newMainMoves = [...oldMoves.slice(0, anchor), ...promotedNodes];
+    const newEvals: EvaluatedMove[] = oldEvals.filter((em) => em.ply <= anchor);
+    for (const vn of variationMoves) {
+      const ve = variationEvals[vn.plyInBranch];
+      if (ve) {
+        newEvals.push({ ...ve, ply: anchor + vn.plyInBranch });
+      }
+    }
+
+    const promotedStepTarget = anchor + Math.max(1, variationStep || variationMoves.length);
+
+    setSavedGames((prev) => {
+      const next = [oldGameRecord, ...prev];
+      saveGames(next);
+      return next;
+    });
+    setActiveSavedGameId(null);
+    setMoves(newMainMoves);
+    setEvaluatedMoves(newEvals);
+    setSideBranches(nextBranches);
+    setCurrentWhiteProfile(null);
+    setCurrentBlackProfile(null);
+    setCurrentPly(promotedStepTarget);
+    exitVariation();
+  }, [
+    variationAnchorPly,
+    variationMoves,
+    variationStep,
+    variationEvals,
+    moves,
+    evaluatedMoves,
+    gameMeta,
+    buildPgnForLine,
+    settings.analysisDepth,
+    currentWhiteProfile,
+    currentBlackProfile,
+    sideBranches,
+    activeVariationBranchId,
+    exitVariation,
+  ]);
+
+  const handleDeleteVariation = useCallback(() => {
+    if (activeVariationBranchId) {
+      setSideBranches((prev) => {
+        const next = prev.filter((b) => b.id !== activeVariationBranchId);
+        persistSideBranchesToActiveGame(next);
+        return next;
+      });
+    }
+    if (variationAnchorPly !== null) {
+      setCurrentPly(variationAnchorPly);
+    }
+    exitVariation();
+  }, [activeVariationBranchId, variationAnchorPly, persistSideBranchesToActiveGame, exitVariation]);
+
+  const handleOpenSideBranch = useCallback(
+    (branchId: string) => {
+      const br = sideBranches.find((b) => b.id === branchId);
+      if (!br || br.moves.length === 0) return;
+      variationTokenRef.current += 1;
+      setIsEvaluatingVariationMove(false);
+      setVariationAnchorPly(br.anchorPly);
+      setVariationMoves([...br.moves]);
+      setVariationStep(br.moves.length);
+      setVariationEvals(br.evals ? { ...br.evals } : {});
+      setActiveVariationBranchId(br.id);
+    },
+    [sideBranches]
+  );
+
+  const handleDeleteSideBranch = useCallback(
+    (branchId: string) => {
+      setSideBranches((prev) => {
+        const next = prev.filter((b) => b.id !== branchId);
+        persistSideBranchesToActiveGame(next);
+        return next;
+      });
+      if (activeVariationBranchId === branchId) {
+        exitVariation();
+      }
+    },
+    [activeVariationBranchId, persistSideBranchesToActiveGame, exitVariation]
+  );
+
   const handleStartAnalysis = async () => {
     if (moves.length === 0 || isAnalyzing) return;
     exitVariation();
@@ -839,6 +1136,14 @@ export default function App() {
         quickScanDepth: settings.quickScanDepth,
         quickScanOnly: settings.quickScanOnly,
         multiPv: settings.multiPv,
+        analysisMode: settings.analysisMode,
+        adaptiveMultiPv: settings.adaptiveMultiPv,
+        adaptiveMultiPvThresholdCp: settings.adaptiveMultiPvThresholdCp,
+        smartStageSkipping: settings.smartStageSkipping,
+        openingReducedDepth: settings.openingReducedDepth,
+        mopupReducedDepth: settings.mopupReducedDepth,
+        maxNodesPerMove: settings.maxNodesPerMove,
+        sessionId: `main-${Date.now()}`,
         signal: analysisSignalRef.current,
         onProgress: (p) => setAnalysisProgress(p),
         onMovesUpdated: (updated) => {
@@ -895,10 +1200,11 @@ export default function App() {
           evaluatedMoves: finalEvaluated,
           whiteProfile: wProf,
           blackProfile: bProf,
+          sideBranches: sideBranches.length > 0 ? sideBranches : undefined,
         };
         setActiveSavedGameId(record.id);
         setSavedGames((prev) => {
-          const next = [record, ...prev].slice(0, 30);
+          const next = [record, ...prev];
           saveGames(next);
           return next;
         });
@@ -1114,6 +1420,7 @@ export default function App() {
     setEvaluatedMoves(record.evaluatedMoves);
     setCurrentWhiteProfile(record.whiteProfile || null);
     setCurrentBlackProfile(record.blackProfile || null);
+    setSideBranches(record.sideBranches ? [...record.sideBranches] : []);
     setActiveTab('analysis');
   };
 
@@ -1143,6 +1450,10 @@ export default function App() {
       result?: string;
       pgn: string;
       targetDepth?: number;
+      analysisMode?: AnalysisMode;
+      adaptiveMultiPv?: boolean;
+      smartStageSkipping?: boolean;
+      maxNodesPerMove?: number;
       addToProfilePlayerName?: string;
       addToProfileColor?: 'w' | 'b';
     }>,
@@ -1788,20 +2099,30 @@ export default function App() {
 
             {/* Variation Reminder Strip right under Board */}
             {isInVariation && (
-              <div className="px-3 py-2 rounded-md border border-[var(--accent-primary)]/40 bg-[var(--accent-soft)] flex items-center justify-between gap-2 text-xs">
+              <div className="px-3 py-2 rounded-md border border-[var(--accent-primary)]/40 bg-[var(--accent-soft)] flex flex-wrap items-center justify-between gap-2 text-xs">
                 <div className="flex items-center gap-2 min-w-0">
                   <GitBranch className="w-3.5 h-3.5 text-[var(--accent-primary)] shrink-0" />
                   <span className="truncate font-medium text-[var(--text-primary)]">
                     Проверка варианта · основная партия сохранена
                   </span>
                 </div>
-                <button
-                  onClick={exitVariation}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] text-white text-[11px] font-semibold shrink-0 whitespace-nowrap"
-                >
-                  <Undo2 className="w-3 h-3" />
-                  Вернуться к партии
-                </button>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    onClick={handlePromoteVariation}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-semibold whitespace-nowrap"
+                    title="Сделать этот вариант основной линией"
+                  >
+                    <ArrowUpRight className="w-3 h-3" />
+                    Основным
+                  </button>
+                  <button
+                    onClick={handleReturnFromVariationSaveBranch}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] text-white text-[11px] font-semibold whitespace-nowrap"
+                  >
+                    <Undo2 className="w-3 h-3" />
+                    Вернуться (сохр.)
+                  </button>
+                </div>
               </div>
             )}
 
@@ -1858,6 +2179,13 @@ export default function App() {
                   isEvaluatingVariationMove={isEvaluatingVariationMove}
                   onSelectVariationStep={setVariationStep}
                   onExitVariation={exitVariation}
+                  sideBranches={sideBranches}
+                  onPromoteVariation={handlePromoteVariation}
+                  onSaveVariationAsGame={handleSaveVariationAsGame}
+                  onReturnFromVariationSaveBranch={handleReturnFromVariationSaveBranch}
+                  onDeleteVariation={handleDeleteVariation}
+                  onOpenSideBranch={handleOpenSideBranch}
+                  onDeleteSideBranch={handleDeleteSideBranch}
                   onExportPgn={handleExportPgn}
                 />
               </div>
@@ -1903,6 +2231,7 @@ export default function App() {
                 pgnBlackElo={gameMeta.blackElo}
                 evaluatedMovesBeforeTakeover={evaluatedMovesBeforeTakeover}
                 dbConfig={dbConfig}
+                currentFen={currentFen}
                 isBotThinking={isBotThinking}
                 bookStatusMessage={bookStatusMessage}
                 botLog={botLog}
@@ -1939,6 +2268,8 @@ export default function App() {
                   }));
                   setActiveTab('bots');
                 }}
+                savedGames={savedGames}
+                onDeleteSavedGameFromHistory={handleDeleteSavedGame}
               />
             )}
           </div>
@@ -1948,6 +2279,7 @@ export default function App() {
       <LoadGameModal
         open={loadModalOpen}
         onClose={() => setLoadModalOpen(false)}
+        defaultSettings={settings}
         onLoadPgn={(pgn, title, customNames) => {
           handleLoadPgn(pgn, title, customNames);
           setActiveTab('analysis');

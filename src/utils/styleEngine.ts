@@ -152,6 +152,20 @@ export const TRAIT_DEFINITIONS: Record<TraitKey, TraitMetaDef> = {
 
 export const ALL_TRAIT_KEYS = Object.keys(TRAIT_DEFINITIONS) as TraitKey[];
 
+/**
+ * Event-based traits (rare tactical/endgame/defensive/blunder situations) must not be wiped out
+ * by a calm opening during live dynamic context blending.
+ */
+export const EVENT_BASED_TRAITS = new Set<TraitKey>([
+  'nonObviousTactics',
+  'sacrificialBoldness',
+  'blunderComplexity',
+  'defensiveResilience',
+  'advantageConversion',
+  'endgameTechnique',
+  'earlyCastling',
+]);
+
 export const TRAIT_CATEGORY_LABELS: Record<TraitMetaDef['category'], string> = {
   tactics: 'Тактика, жертвы и инициатива',
   positional: 'Позиция, структура и размены',
@@ -359,21 +373,21 @@ export function getEloExpectedNorms(elo: number): {
   const t = Math.max(0, Math.min(1, (elo - 450) / 2050)); // 0 at 450 Elo -> 1 at 2500 Elo
   return {
     accuracy: expectedAccuracyForElo(elo),
-    complexAcc: 42 + t * 48,        // 42% at 450 -> 90% at 2500
-    defenseAcc: 40 + t * 44,        // 40% at 450 -> 84% at 2500
-    conversionAcc: 50 + t * 44,     // 50% at 450 -> 94% at 2500
-    endgameAcc: 48 + t * 44,        // 48% at 450 -> 92% at 2500
-    openingAcc: 54 + t * 40,        // 54% at 450 -> 94% at 2500
-    consistency: 34 + t * 52,       // 34 at 450 -> 86 at 2500
-    blunderComplexity: 26 + t * 48, // 26 at 450 -> 74 at 2500
-    nonObviousRate: 0.14 + t * 0.56,// 14% at 450 -> 70% at 2500
-    exchangeRate: 0.44 - t * 0.08,  // 44% captures at low Elo -> 36% at GM
-    pawnCare: 50 + t * 32,          // 50 at 450 -> 82 at 2500
-    activity: 46 + t * 24,          // 46 at 450 -> 70 at 2500
-    initiativeRate: 0.42 + t * 0.18,// 0.42 -> 0.60
-    kingAggression: 46 + t * 14,    // 46 -> 60
-    sacRate: 44 + t * 16,           // 44 -> 60
-    castlingMove: 13 - t * 5.5,     // move 13 at 450 -> move 7.5 at 2500
+    complexAcc: 42 + t * 48,         // 42% at 450 -> 90% at 2500
+    defenseAcc: 40 + t * 44,         // 40% at 450 -> 84% at 2500
+    conversionAcc: 50 + t * 44,      // 50% at 450 -> 94% at 2500
+    endgameAcc: 48 + t * 44,         // 48% at 450 -> 92% at 2500
+    openingAcc: 54 + t * 40,         // 54% at 450 -> 94% at 2500
+    consistency: 34 + t * 52,        // 34 at 450 -> 86 at 2500
+    blunderComplexity: 24 + t * 38,  // 24 at 450 -> 62 at 2500 (realistic error chaos)
+    nonObviousRate: 0.14 + t * 0.52, // 14% at 450 -> 66% at 2500
+    exchangeRate: 0.44 - t * 0.08,   // 44% captures at low Elo -> 36% at GM
+    pawnCare: 50 + t * 32,           // 50 at 450 -> 82 at 2500
+    activity: 42 + t * 16,           // 42 at 450 -> 58 at 2500 (piece/central baseline)
+    initiativeRate: 0.34 + t * 0.14, // 0.34 -> 0.48
+    kingAggression: 46 + t * 12,     // 46 -> 58
+    sacRate: 46 + t * 6,             // 46 -> 52 (event-weighted baseline)
+    castlingMove: 13 - t * 5.5,      // move 13 at 450 -> move 7.5 at 2500
   };
 }
 
@@ -513,7 +527,9 @@ export function buildPlayerStyleProfile(
   let complexAccSum = 0;
 
   let errorSamples = 0;
-  let errorComplexitySum = 0;
+  let errorWeightSum = 0;
+  let errorComplexityWeightedSum = 0;
+  let seriousMistakesOrBlunders = 0;
 
   let endgameSamples = 0;
   let endgameAccSum = 0;
@@ -522,10 +538,12 @@ export function buildPlayerStyleProfile(
   let openingScoreSum = 0;
 
   let activitySamples = 0;
-  let activitySum = 0;
+  let activityWeightSum = 0;
+  let activityWeightedSum = 0;
 
   let sacSamples = 0;
-  let sacScoreSum = 0;
+  let sacWeightSum = 0;
+  let sacWeightedSum = 0;
 
   let defenseSamples = 0;
   let defenseAccSum = 0;
@@ -620,7 +638,7 @@ export function buildPlayerStyleProfile(
       aggressionScoreSum += Math.min(100, moveAggr);
     }
 
-    // 7. Blunder complexity
+    // 7. Blunder complexity (severity-weighted so mild ?! in calm lines doesn't ruin a GM's score)
     if (
       m.classification === 'inaccuracy' ||
       m.classification === 'mistake' ||
@@ -628,7 +646,21 @@ export function buildPlayerStyleProfile(
       m.classification === 'missed_win'
     ) {
       errorSamples++;
-      errorComplexitySum += m.complexity;
+      const sevWeight =
+        m.classification === 'blunder'
+          ? 4.0
+          : m.classification === 'missed_win'
+            ? 3.5
+            : m.classification === 'mistake'
+              ? 2.0
+              : 0.35;
+      if (m.classification !== 'inaccuracy') {
+        seriousMistakesOrBlunders++;
+      }
+      const adjustedComp =
+        m.classification === 'inaccuracy' ? Math.min(100, m.complexity + 16) : m.complexity;
+      errorWeightSum += sevWeight;
+      errorComplexityWeightedSum += adjustedComp * sevWeight;
     }
 
     // 8. Endgame technique (downweight trivial -40/+40 mop-up moves unless a blunder/missed_win happened)
@@ -653,27 +685,66 @@ export function buildPlayerStyleProfile(
       openingScoreSum += Math.max(0, Math.min(100, opMoveScore));
     }
 
-    // 10. Piece activity & centralization
-    if (m.ply >= 6) {
-      activitySamples++;
+    // 10. Piece activity & centralization (focus on minor/major pieces + central pawns, not king safety steps)
+    const pieceType = playedMove?.piece;
+    const isPieceMove =
+      pieceType === 'n' || pieceType === 'b' || pieceType === 'r' || pieceType === 'q';
+    const isCentralFile = playedMove ? ['c', 'd', 'e', 'f'].includes(m.to[0]) : false;
+    if (m.ply >= 4 && (isPieceMove || (pieceType === 'p' && isCentralFile))) {
+      const fromXY = squareToXY(m.from);
       const toXY = squareToXY(m.to);
-      const centerDist = Math.hypot(toXY.file - 3.5, toXY.rank - 3.5);
+      const centerDistAfter = Math.hypot(toXY.file - 3.5, toXY.rank - 3.5);
+      const centerDistBefore = Math.hypot(fromXY.file - 3.5, fromXY.rank - 3.5);
       const forwardRank = color === 'w' ? toXY.rank : 7 - toXY.rank;
-      const centralization = Math.max(0, 100 - centerDist * 22);
-      const forwardPush = Math.min(100, 35 + forwardRank * 10);
-      activitySum += centralization * 0.6 + forwardPush * 0.4;
+      const centralization = Math.max(0, 100 - centerDistAfter * 19);
+      const forwardPush = Math.min(100, 38 + forwardRank * 9.5);
+      const moveTowardsCenterBonus = centerDistAfter < centerDistBefore ? 8 : 0;
+      const moveScore = Math.min(
+        100,
+        centralization * 0.62 + forwardPush * 0.38 + moveTowardsCenterBonus
+      );
+      const weight = isPieceMove ? 1.25 : 0.65;
+      activitySamples++;
+      activityWeightSum += weight;
+      activityWeightedSum += moveScore * weight;
     }
 
-    // 11. Sacrificial boldness (penalize unsound blunders disguised as sacrifices)
+    // 11. Sacrificial boldness (event-weighted so calm positional moves don't crush true sacrifice intent)
+    const chessAfter = new Chess(m.fenAfter);
+    const enemyColor = color === 'w' ? 'b' : 'w';
+    const landsUnderAttack = chessAfter.isAttacked(
+      m.to as Parameters<Chess['isAttacked']>[0],
+      enemyColor
+    );
+
     if (m.ply >= 6) {
       sacSamples++;
-      if (m.classification === 'true_brilliant') sacScoreSum += 100;
-      else if (m.classification === 'brilliant') sacScoreSum += 95;
-      else if (m.classification === 'etude_brilliant') sacScoreSum += 92;
-      else if (m.complexity >= 55 && m.winProbLoss <= 4) sacScoreSum += 68;
-      else if (m.san.includes('+') && m.winProbLoss <= 8) sacScoreSum += 62;
-      else if (m.classification === 'blunder') sacScoreSum += 26;
-      else sacScoreSum += 38;
+      let moveSacScore = 48;
+      let sacWeight = 0.32;
+      if (m.classification === 'true_brilliant') {
+        moveSacScore = 100;
+        sacWeight = 3.2;
+      } else if (m.classification === 'brilliant') {
+        moveSacScore = 96;
+        sacWeight = 2.8;
+      } else if (m.classification === 'etude_brilliant') {
+        moveSacScore = 94;
+        sacWeight = 2.6;
+      } else if (landsUnderAttack && !playedMove?.captured && m.winProbLoss <= 5) {
+        moveSacScore = 88;
+        sacWeight = 2.1;
+      } else if (m.complexity >= 52 && m.winProbLoss <= 4) {
+        moveSacScore = 76;
+        sacWeight = 1.4;
+      } else if (m.san.includes('+') && m.winProbLoss <= 6) {
+        moveSacScore = 70;
+        sacWeight = 1.1;
+      } else if (m.classification === 'blunder') {
+        moveSacScore = 24;
+        sacWeight = 1.5;
+      }
+      sacWeightSum += sacWeight;
+      sacWeightedSum += moveSacScore * sacWeight;
     }
 
     // 12. Defensive resilience (when winProbBefore < 44%)
@@ -693,16 +764,19 @@ export function buildPlayerStyleProfile(
       conversionScoreSum += conv;
     }
 
-    // 14. Initiative drive
+    // 14. Initiative drive (include checks, captures, central/forward piece threats & thrusts)
     if (m.ply >= 6) {
       initiativeSamples++;
-      const chessAfter = new Chess(m.fenAfter);
       const givesCheck = chessAfter.inCheck();
-      const isAdvanceCapture = Boolean(playedMove?.captured);
-      if (givesCheck) initiativeHits += 1.2;
-      else if (isAdvanceCapture) initiativeHits += 0.85;
-      else if (m.complexity >= 50 && m.winProbLoss <= 3) initiativeHits += 0.7;
-      else initiativeHits += 0.3;
+      const isCapture = Boolean(playedMove?.captured);
+      const forwardRank = color === 'w' ? squareToXY(m.to).rank : 7 - squareToXY(m.to).rank;
+      const forwardPieceOrCenterPush =
+        (isPieceMove && forwardRank >= 4) || (pieceType === 'p' && forwardRank >= 4);
+      if (givesCheck) initiativeHits += 1.25;
+      else if (isCapture) initiativeHits += 0.85;
+      else if (m.complexity >= 48 && m.winProbLoss <= 3.5) initiativeHits += 0.72;
+      else if (forwardPieceOrCenterPush && m.winProbLoss <= 3.5) initiativeHits += 0.56;
+      else initiativeHits += 0.25;
     }
   }
 
@@ -761,15 +835,15 @@ export function buildPlayerStyleProfile(
     ),
     sacrificialBoldness: makeMetric(
       'sacrificialBoldness',
-      sacSamples > 0
-        ? eloRelativeScore(sacScoreSum / sacSamples, norms.sacRate, 18)
+      sacWeightSum > 0
+        ? eloRelativeScore(sacWeightedSum / sacWeightSum, norms.sacRate, 15)
         : null,
       sacSamples
     ),
     initiativeDrive: makeMetric(
       'initiativeDrive',
       initiativeSamples > 0
-        ? eloRelativeScore(initiativeHits / initiativeSamples, norms.initiativeRate, 0.24)
+        ? eloRelativeScore(initiativeHits / initiativeSamples, norms.initiativeRate, 0.22)
         : null,
       initiativeSamples
     ),
@@ -796,8 +870,8 @@ export function buildPlayerStyleProfile(
     ),
     pieceActivity: makeMetric(
       'pieceActivity',
-      activitySamples > 0
-        ? eloRelativeScore(activitySum / activitySamples, norms.activity, 18)
+      activityWeightSum > 0
+        ? eloRelativeScore(activityWeightedSum / activityWeightSum, norms.activity, 14)
         : null,
       activitySamples
     ),
@@ -810,8 +884,15 @@ export function buildPlayerStyleProfile(
     ),
     blunderComplexity: makeMetric(
       'blunderComplexity',
-      errorSamples > 0
-        ? eloRelativeScore(errorComplexitySum / errorSamples, norms.blunderComplexity, 22)
+      errorWeightSum > 0
+        ? (() => {
+            const rawComp = errorComplexityWeightedSum / errorWeightSum;
+            const floored =
+              seriousMistakesOrBlunders === 0
+                ? Math.max(rawComp, norms.blunderComplexity + 6)
+                : rawComp;
+            return eloRelativeScore(floored, norms.blunderComplexity, 20);
+          })()
         : null,
       errorSamples
     ),

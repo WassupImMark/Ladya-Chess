@@ -1,5 +1,5 @@
-import React from 'react';
-import { Bot, Play, Square, BookOpen, Sliders } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { Bot, Play, Square, BookOpen, Sliders, Sparkles } from 'lucide-react';
 import {
   BotConfig,
   DatabaseQueryConfig,
@@ -9,6 +9,10 @@ import {
 } from '../types/chess';
 import { TRAIT_DEFINITIONS } from '../utils/styleEngine';
 import { resolveBotTraits } from '../services/adaptiveBot';
+import {
+  PlayerOpeningMemoryResult,
+  queryPlayerOpeningMemory,
+} from '../services/databaseApi';
 
 interface BotsPanelProps {
   botConfig: BotConfig;
@@ -20,6 +24,7 @@ interface BotsPanelProps {
   pgnBlackElo?: number;
   evaluatedMovesBeforeTakeover: EvaluatedMove[];
   dbConfig: DatabaseQueryConfig;
+  currentFen?: string;
   isBotThinking: boolean;
   bookStatusMessage: string | null;
   botLog: string[];
@@ -58,6 +63,7 @@ export const BotsPanel: React.FC<BotsPanelProps> = ({
   pgnBlackElo,
   evaluatedMovesBeforeTakeover,
   dbConfig,
+  currentFen,
   isBotThinking,
   bookStatusMessage,
   botLog,
@@ -66,6 +72,7 @@ export const BotsPanel: React.FC<BotsPanelProps> = ({
   onTriggerBotMoveNow,
   onStopBots,
 }) => {
+  const [openingPreview, setOpeningPreview] = useState<PlayerOpeningMemoryResult | null>(null);
   const allAvailableProfiles: PlayerStyleProfile[] = [
     ...(currentWhiteProfile
       ? [
@@ -98,6 +105,36 @@ export const BotsPanel: React.FC<BotsPanelProps> = ({
     opponentPgnElo: pgnWhiteElo,
     evaluatedMovesBeforeTakeover,
   });
+
+  const activeTurnProfileId = turn === 'w' ? botConfig.whiteProfileId : botConfig.blackProfileId;
+  const activeTurnProfile =
+    activeTurnProfileId !== 'custom'
+      ? allAvailableProfiles.find((p) => p.id === activeTurnProfileId)
+      : undefined;
+  const activeTurnPlayerName = activeTurnProfile
+    ? activeTurnProfile.playerName.replace(/\s*\((Белые|Чёрные) из партии\)$/, '').trim()
+    : '';
+  const sharpeningPower = botConfig.openingSharpeningPower ?? 2.2;
+
+  useEffect(() => {
+    if (botConfig.usePlayerOpeningMemory === false || !activeTurnPlayerName) {
+      setOpeningPreview(null);
+      return;
+    }
+    const fenToQuery =
+      currentFen || 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
+    let cancelled = false;
+    queryPlayerOpeningMemory(fenToQuery, activeTurnPlayerName, turn, sharpeningPower)
+      .then((res) => {
+        if (!cancelled) setOpeningPreview(res);
+      })
+      .catch(() => {
+        if (!cancelled) setOpeningPreview(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [botConfig.usePlayerOpeningMemory, activeTurnPlayerName, turn, sharpeningPower, currentFen]);
 
   const updateCustomTrait = (side: 'w' | 'b', key: TraitKey, val: number) => {
     if (side === 'w') {
@@ -226,9 +263,94 @@ export const BotsPanel: React.FC<BotsPanelProps> = ({
           </label>
         </div>
 
-        {/* Opening Book Bot Mode */}
-        <div className="p-3 rounded-md bg-[var(--bg-surface-alt)] border border-[var(--border-hairline)] space-y-2">
+        {/* Opening Book & Player Repertoire Memory */}
+        <div className="p-3 rounded-md bg-[var(--bg-surface-alt)] border border-[var(--border-hairline)] space-y-2.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
+            <label className="flex items-center gap-2 cursor-pointer text-xs font-semibold">
+              <input
+                type="checkbox"
+                checked={botConfig.usePlayerOpeningMemory !== false}
+                onChange={(e) =>
+                  onChangeBotConfig({ ...botConfig, usePlayerOpeningMemory: e.target.checked })
+                }
+                className="accent-[var(--accent-primary)] w-4 h-4"
+              />
+              <Sparkles className="w-4 h-4 text-[var(--accent-primary)]" />
+              Память любимых дебютов игрока (Lichess + локальная база)
+            </label>
+
+            {botConfig.usePlayerOpeningMemory !== false && (
+              <div className="flex items-center gap-2 text-[11px]">
+                <span className="text-[var(--text-muted)]">Усиление фаворитов (k):</span>
+                <input
+                  type="range"
+                  min={1.2}
+                  max={4.0}
+                  step={0.2}
+                  value={sharpeningPower}
+                  onChange={(e) =>
+                    onChangeBotConfig({
+                      ...botConfig,
+                      openingSharpeningPower: Number(e.target.value),
+                    })
+                  }
+                  className="w-24 accent-[var(--accent-primary)]"
+                />
+                <span className="font-mono-num font-bold text-[var(--accent-primary)]">
+                  {sharpeningPower.toFixed(1)}
+                </span>
+              </div>
+            )}
+          </div>
+
+          {botConfig.usePlayerOpeningMemory !== false && (
+            <div className="text-[11px] text-[var(--text-muted)]">
+              Пример для k={sharpeningPower.toFixed(1)}: 90% / 10% →{' '}
+              <span className="font-mono-num text-[var(--text-primary)] font-semibold">
+                {(
+                  (Math.pow(0.9, sharpeningPower) /
+                    (Math.pow(0.9, sharpeningPower) + Math.pow(0.1, sharpeningPower))) *
+                  100
+                ).toFixed(1)}
+                %
+              </span>{' '}
+              / {(
+                (Math.pow(0.1, sharpeningPower) /
+                  (Math.pow(0.9, sharpeningPower) + Math.pow(0.1, sharpeningPower))) *
+                100
+              ).toFixed(1)}
+              % (редкие отклонения занижаются).
+            </div>
+          )}
+
+          {openingPreview && openingPreview.candidates.length > 0 && (
+            <div className="p-2 rounded border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[11px] space-y-1">
+              <div className="flex items-center justify-between text-[var(--text-secondary)]">
+                <span>
+                  Прогноз для <strong className="text-[var(--text-primary)]">{openingPreview.playerName}</strong> ({turn === 'w' ? 'Белые' : 'Чёрные'})
+                </span>
+                <span className="font-mono-num text-[var(--text-muted)]">
+                  {openingPreview.totalPositions} парт.
+                </span>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {openingPreview.candidates.slice(0, 3).map((c) => (
+                  <span
+                    key={c.uci}
+                    className="px-2 py-0.5 rounded border border-[var(--border-hairline)] bg-[var(--bg-surface)] font-mono-num"
+                  >
+                    <strong className="text-[var(--text-primary)]">{c.san}</strong>{' '}
+                    <span className="text-[var(--accent-primary)] font-bold">
+                      {(c.sharpenedProb * 100).toFixed(1)}%
+                    </span>{' '}
+                    <span className="text-[var(--text-muted)]">(было {c.rawPct.toFixed(0)}%)</span>
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[var(--border-hairline)]">
             <label className="flex items-center gap-2 cursor-pointer text-xs font-semibold">
               <input
                 type="checkbox"
@@ -239,7 +361,7 @@ export const BotsPanel: React.FC<BotsPanelProps> = ({
                 className="accent-[var(--accent-primary)] w-4 h-4"
               />
               <BookOpen className="w-4 h-4 text-[var(--accent-primary)]" />
-              Режим дебютной библиотеки (самый частый ход базы {dbConfig.minElo}–{dbConfig.maxElo} Elo)
+              Общая дебютная библиотека (база {dbConfig.minElo}–{dbConfig.maxElo} Elo)
             </label>
 
             {botConfig.useOpeningBookFromDb && (

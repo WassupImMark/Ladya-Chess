@@ -13,8 +13,11 @@ import {
 } from 'lucide-react';
 import {
   DatabaseQueryConfig,
+  ExplorerGameRef,
   ExplorerResponse,
   ImportedPlayerGame,
+  PlayerOutcomeStats6,
+  SavedGameRecord,
   TimeSpeed,
 } from '../types/chess';
 import {
@@ -27,7 +30,11 @@ import {
   queryOpeningExplorer,
 } from '../services/databaseApi';
 import { STARTER_DATABASE_GAMES } from '../data/starterDatabaseGames';
-import { loadLocalDbGames, saveLocalDbGames } from '../services/storage';
+import {
+  hydrateStorageFromIndexedDb,
+  loadLocalDbGames,
+  saveLocalDbGames,
+} from '../services/storage';
 
 interface DatabasePanelProps {
   currentFen: string;
@@ -36,6 +43,8 @@ interface DatabasePanelProps {
   onPlayExplorerMove: (uci: string) => void;
   onLoadPgn: (pgn: string, title?: string) => void;
   onEnableBookBot: () => void;
+  savedGames?: SavedGameRecord[];
+  onDeleteSavedGameFromHistory?: (id: string) => void;
 }
 
 const SPEED_OPTIONS: Array<{ id: TimeSpeed; label: string }> = [
@@ -54,12 +63,15 @@ export const DatabasePanel: React.FC<DatabasePanelProps> = ({
   onPlayExplorerMove,
   onLoadPgn,
   onEnableBookBot,
+  savedGames = [],
+  onDeleteSavedGameFromHistory,
 }) => {
   const [data, setData] = useState<ExplorerResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [loadingPgnId, setLoadingPgnId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [isLichess401, setIsLichess401] = useState(false);
+  const [show6StatsMoves, setShow6StatsMoves] = useState(true);
 
   // Server-backed Lichess OAuth session state
   const [lichessConnected, setLichessConnected] = useState(false);
@@ -68,13 +80,25 @@ export const DatabasePanel: React.FC<DatabasePanelProps> = ({
   const popupRef = useRef<Window | null>(null);
   const pollTimerRef = useRef<number | null>(null);
 
-  // Local custom-Elo DB state
+  // Local custom-Elo DB state (backed by IndexedDB)
   const [localGames, setLocalGames] = useState<ImportedPlayerGame[]>(() => loadLocalDbGames());
   const [importPlatform, setImportPlatform] = useState<'chesscom' | 'lichess'>('chesscom');
   const [importUser, setImportUser] = useState('hikaru');
-  const [importCount, setImportCount] = useState(25);
+  const [importCount, setImportCount] = useState(50);
   const [importingLocal, setImportingLocal] = useState(false);
   const [localImportNotice, setLocalImportNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    hydrateStorageFromIndexedDb().then((res) => {
+      if (active) {
+        setLocalGames(res.localDbGames);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const stopPolling = useCallback(() => {
     if (pollTimerRef.current !== null) {
@@ -194,7 +218,7 @@ export const DatabasePanel: React.FC<DatabasePanelProps> = ({
     setError(null);
     setIsLichess401(false);
     try {
-      const res = await queryOpeningExplorer(currentFen, dbConfig, localGames);
+      const res = await queryOpeningExplorer(currentFen, dbConfig, localGames, savedGames);
       setData(res);
     } catch (err) {
       setData(null);
@@ -231,8 +255,14 @@ export const DatabasePanel: React.FC<DatabasePanelProps> = ({
     dbConfig.minGamesThreshold,
     dbConfig.playerUsername,
     dbConfig.playerColor,
+    dbConfig.playerFilterEnabled,
+    dbConfig.playerFilterName,
+    dbConfig.playerFilterIncludeLocal,
+    dbConfig.playerFilterIncludeHistory,
+    dbConfig.playerFilterIncludeOnline,
     dbConfig.speeds.join(','),
     localGames.length,
+    savedGames.length,
     lichessConnected,
   ]);
 
@@ -245,24 +275,60 @@ export const DatabasePanel: React.FC<DatabasePanelProps> = ({
     onChangeDbConfig({ ...dbConfig, speeds: next });
   };
 
-  const handleLoadDbGame = async (gameId: string, title: string) => {
-    if (dbConfig.source === 'local') {
-      const found = localGames.find((g) => g.id === gameId);
-      if (found) {
-        onLoadPgn(found.pgn, title);
+  const handleLoadDbGame = async (game: ExplorerGameRef, title: string) => {
+    if (game.sourceKind === 'local' || dbConfig.source === 'local') {
+      const foundLocal = localGames.find((g) => g.id === game.id);
+      if (foundLocal) {
+        onLoadPgn(foundLocal.pgn, title);
+        return;
       }
-      return;
+    }
+    if (game.sourceKind === 'history') {
+      const foundHist = savedGames.find((g) => g.id === game.id);
+      if (foundHist) {
+        onLoadPgn(foundHist.pgn, title);
+        return;
+      }
     }
 
-    setLoadingPgnId(gameId);
+    setLoadingPgnId(game.id);
     setError(null);
     try {
-      const pgn = await fetchExplorerGamePgn(gameId, dbConfig.source === 'masters');
+      const pgn = await fetchExplorerGamePgn(game.id, dbConfig.source === 'masters');
       onLoadPgn(pgn, title);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Не удалось скачать PGN партии');
     } finally {
       setLoadingPgnId(null);
+    }
+  };
+
+  const deleteGamesByIds = (idsToDelete: string[]) => {
+    if (idsToDelete.length === 0) return;
+    const idSet = new Set(idsToDelete);
+
+    const nextLocal = localGames.filter((g) => !idSet.has(g.id));
+    let removedLocal = localGames.length - nextLocal.length;
+    if (removedLocal > 0) {
+      setLocalGames(nextLocal);
+      saveLocalDbGames(nextLocal);
+    }
+
+    let removedHistory = 0;
+    if (onDeleteSavedGameFromHistory) {
+      for (const sg of savedGames) {
+        if (idSet.has(sg.id)) {
+          onDeleteSavedGameFromHistory(sg.id);
+          removedHistory++;
+        }
+      }
+    }
+
+    if (removedLocal + removedHistory > 0) {
+      clearExplorerCache();
+      setLocalImportNotice(
+        `Удалено партий: ${removedLocal + removedHistory} (лок. база: ${removedLocal}, история: ${removedHistory}).`
+      );
     }
   };
 
@@ -283,11 +349,12 @@ export const DatabasePanel: React.FC<DatabasePanelProps> = ({
         const merged = [...fetched, ...localGames].filter(
           (item, index, arr) => arr.findIndex((x) => x.id === item.id) === index
         );
-        const capped = merged.slice(0, 200);
-        setLocalGames(capped);
-        saveLocalDbGames(capped);
+        saveLocalDbGames(merged);
+        const persisted = loadLocalDbGames();
+        setLocalGames(persisted);
+        clearExplorerCache();
         setLocalImportNotice(
-          `Добавлено ${fetched.length} партий (${importUser}). Всего в локальной базе: ${capped.length}.`
+          `Добавлено ${fetched.length} партий (${importUser}). Всего в локальной базе: ${persisted.length}.`
         );
       }
     } catch (err) {
@@ -301,11 +368,12 @@ export const DatabasePanel: React.FC<DatabasePanelProps> = ({
     const merged = [...STARTER_DATABASE_GAMES, ...localGames].filter(
       (item, index, arr) => arr.findIndex((x) => x.id === item.id) === index
     );
-    const capped = merged.slice(0, 200);
-    setLocalGames(capped);
-    saveLocalDbGames(capped);
+    saveLocalDbGames(merged);
+    const persisted = loadLocalDbGames();
+    setLocalGames(persisted);
+    clearExplorerCache();
     setLocalImportNotice(
-      `Загружен стартовый пакет (18 партий, 920–2350 Elo). Всего: ${capped.length}.`
+      `Загружен стартовый пакет (18 партий, 920–2350 Elo). Всего: ${persisted.length}.`
     );
   };
 
@@ -319,12 +387,19 @@ export const DatabasePanel: React.FC<DatabasePanelProps> = ({
         setError('В файле не найдены корректные PGN-партии.');
         return;
       }
-      const merged = [...parsed, ...localGames].slice(0, 200);
-      setLocalGames(merged);
+      const merged = [...parsed, ...localGames].filter(
+        (item, index, arr) => arr.findIndex((x) => x.id === item.id) === index
+      );
       saveLocalDbGames(merged);
-      setLocalImportNotice(`Загружено ${parsed.length} партий из файла.`);
+      const persisted = loadLocalDbGames();
+      setLocalGames(persisted);
+      clearExplorerCache();
+      setLocalImportNotice(
+        `Загружено ${parsed.length} партий из файла. Всего в базе: ${persisted.length}.`
+      );
     };
     reader.readAsText(file);
+    e.target.value = '';
   };
 
   const activeBrackets = mapEloRangeToBrackets(dbConfig.minElo, dbConfig.maxElo);
@@ -567,12 +642,108 @@ export const DatabasePanel: React.FC<DatabasePanelProps> = ({
           </div>
         )}
 
+        {/* 6-Stat Player Filter (combinable with Elo, years, speeds & DB sources) */}
+        <div className="pt-3 border-t border-[var(--border-hairline)] space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <label className="inline-flex items-center gap-2 text-xs font-semibold cursor-pointer">
+              <input
+                type="checkbox"
+                checked={Boolean(dbConfig.playerFilterEnabled)}
+                onChange={(e) =>
+                  onChangeDbConfig({
+                    ...dbConfig,
+                    playerFilterEnabled: e.target.checked,
+                  })
+                }
+                className="rounded border-[var(--border-strong)] accent-[var(--accent-primary)]"
+              />
+              <span>Фильтр по игроку и 6 статов (Белые / Чёрные)</span>
+            </label>
+            {dbConfig.playerFilterEnabled && (
+              <span className="text-[11px] text-[var(--accent-primary)] font-medium">
+                Комбинируется с Elo, годами и контролем
+              </span>
+            )}
+          </div>
+
+          {dbConfig.playerFilterEnabled && (
+            <div className="p-3 rounded-md bg-[var(--bg-surface-alt)] border border-[var(--border-hairline)] space-y-2.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="text"
+                  value={dbConfig.playerFilterName ?? ''}
+                  onChange={(e) =>
+                    onChangeDbConfig({ ...dbConfig, playerFilterName: e.target.value })
+                  }
+                  placeholder="Имя или ник игрока (например, Fischer или hikaru)"
+                  className="flex-1 min-w-[200px] px-2.5 py-1.5 rounded border border-[var(--border-strong)] bg-[var(--bg-canvas)] text-xs"
+                />
+                {dbConfig.playerFilterName && (
+                  <button
+                    type="button"
+                    onClick={() => onChangeDbConfig({ ...dbConfig, playerFilterName: '' })}
+                    className="px-2 py-1.5 rounded border border-[var(--border-hairline)] text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                  >
+                    Сбросить ник
+                  </button>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-4 text-[11px]">
+                <span className="text-[var(--text-muted)]">Источники выборки:</span>
+                <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={dbConfig.playerFilterIncludeLocal !== false}
+                    onChange={(e) =>
+                      onChangeDbConfig({
+                        ...dbConfig,
+                        playerFilterIncludeLocal: e.target.checked,
+                      })
+                    }
+                    className="accent-[var(--accent-primary)]"
+                  />
+                  <span>Локальная база ({localGames.length})</span>
+                </label>
+                <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={dbConfig.playerFilterIncludeHistory !== false}
+                    onChange={(e) =>
+                      onChangeDbConfig({
+                        ...dbConfig,
+                        playerFilterIncludeHistory: e.target.checked,
+                      })
+                    }
+                    className="accent-[var(--accent-primary)]"
+                  />
+                  <span>История анализов ({savedGames.length})</span>
+                </label>
+                <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(dbConfig.playerFilterIncludeOnline)}
+                    onChange={(e) =>
+                      onChangeDbConfig({
+                        ...dbConfig,
+                        playerFilterIncludeOnline: e.target.checked,
+                      })
+                    }
+                    className="accent-[var(--accent-primary)]"
+                  />
+                  <span>Lichess онлайн (ник без пробелов)</span>
+                </label>
+              </div>
+            </div>
+          )}
+        </div>
+
         {/* Local DB Importer */}
         {dbConfig.source === 'local' && (
           <div className="pt-3 border-t border-[var(--border-hairline)] space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
               <span className="font-semibold">
-                Локальная база ({localGames.length} партий, макс. 200)
+                Локальная база ({localGames.length} партий · IndexedDB)
               </span>
               <div className="flex items-center gap-3">
                 <button
@@ -587,6 +758,7 @@ export const DatabasePanel: React.FC<DatabasePanelProps> = ({
                     onClick={() => {
                       setLocalGames([]);
                       saveLocalDbGames([]);
+                      clearExplorerCache();
                       setLocalImportNotice('Локальная база очищена.');
                     }}
                     className="inline-flex items-center gap-1 text-[11px] text-[var(--text-muted)] hover:text-red-400"
@@ -621,13 +793,13 @@ export const DatabasePanel: React.FC<DatabasePanelProps> = ({
               <input
                 type="number"
                 min={5}
-                max={60}
+                max={500}
                 value={importCount}
                 onChange={(e) =>
-                  setImportCount(Math.max(5, Math.min(60, Number(e.target.value) || 25)))
+                  setImportCount(Math.max(5, Math.min(500, Number(e.target.value) || 50)))
                 }
-                className="w-16 px-2 py-1.5 rounded border border-[var(--border-strong)] bg-[var(--bg-canvas)] text-xs font-mono-num"
-                title="Сколько партий загрузить"
+                className="w-20 px-2 py-1.5 rounded border border-[var(--border-strong)] bg-[var(--bg-canvas)] text-xs font-mono-num"
+                title="Сколько партий загрузить (до 500)"
               />
 
               <button
@@ -657,7 +829,7 @@ export const DatabasePanel: React.FC<DatabasePanelProps> = ({
 
       {/* Results Card */}
       <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-4 space-y-3">
-        <div className="flex items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="min-w-0">
             <div className="text-xs font-bold truncate">
               {data?.opening?.name
@@ -670,15 +842,47 @@ export const DatabasePanel: React.FC<DatabasePanelProps> = ({
               </div>
             )}
           </div>
-          <button
-            onClick={fetchNow}
-            disabled={loading}
-            className="p-1.5 rounded border border-[var(--border-hairline)] hover:bg-[var(--bg-hover)] text-[var(--text-secondary)]"
-            title="Обновить"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-          </button>
+
+          <div className="flex items-center gap-1.5">
+            {data?.playerStats6 && (
+              <button
+                type="button"
+                onClick={() => setShow6StatsMoves((v) => !v)}
+                className={`px-2 py-1 rounded border text-[11px] font-medium transition-colors ${
+                  show6StatsMoves
+                    ? 'border-[var(--accent-primary)] bg-[var(--accent-soft)] text-[var(--text-primary)]'
+                    : 'border-[var(--border-hairline)] text-[var(--text-muted)]'
+                }`}
+              >
+                {show6StatsMoves ? '6 статов: Вкл' : 'Обычные шкалы'}
+              </button>
+            )}
+            {data?.matchedGameIds && data.matchedGameIds.length > 0 && (
+              <button
+                type="button"
+                onClick={() => deleteGamesByIds(data.matchedGameIds || [])}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded border border-red-500/35 bg-red-500/10 hover:bg-red-500/20 text-[11px] font-medium text-red-300"
+                title="Удалить все локальные/исторические партии из текущей выборки"
+              >
+                <Trash2 className="w-3 h-3" />
+                Удалить выборку
+              </button>
+            )}
+            <button
+              onClick={fetchNow}
+              disabled={loading}
+              className="p-1.5 rounded border border-[var(--border-hairline)] hover:bg-[var(--bg-hover)] text-[var(--text-secondary)]"
+              title="Обновить"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+            </button>
+          </div>
         </div>
+
+        {/* Overall 6-Stat Summary Bar for Player Filter */}
+        {data?.playerStats6 && (
+          <Player6StatSummary stats={data.playerStats6} total={data.totalGames} />
+        )}
 
         {error && (
           <div className="p-3 rounded-md border border-red-500/40 bg-red-500/10 text-xs text-red-300 space-y-2">
@@ -720,7 +924,7 @@ export const DatabasePanel: React.FC<DatabasePanelProps> = ({
 
         {data && data.moves.length === 0 && !error && (
           <div className="py-5 text-center text-xs text-[var(--text-muted)]">
-            {dbConfig.source === 'local' && localGames.length === 0
+            {dbConfig.source === 'local' && localGames.length === 0 && !dbConfig.playerFilterEnabled
               ? 'Локальная база пуста — нажмите «Стартовый пакет» или загрузите партии с Chess.com/Lichess.'
               : 'Для текущей позиции и выбранных фильтров партии не найдены — вы вышли на уникальную новинку.'}
           </div>
@@ -729,40 +933,69 @@ export const DatabasePanel: React.FC<DatabasePanelProps> = ({
         {data && data.moves.length > 0 && (
           <div className="divide-y divide-[var(--border-hairline)] border border-[var(--border-hairline)] rounded-md overflow-hidden">
             {data.moves.map((m) => {
+              const s6 = m.playerStats6;
+              const use6 = Boolean(s6 && show6StatsMoves);
               const wPct = (m.white / m.total) * 100;
               const dPct = (m.draws / m.total) * 100;
               const bPct = (m.black / m.total) * 100;
+
+              const playerWinPct = s6
+                ? (((s6.playerWhiteWins + s6.playerBlackWins) / Math.max(1, m.total)) * 100)
+                : wPct;
+
               return (
-                <button
+                <div
                   key={m.uci}
-                  onClick={() => onPlayExplorerMove(m.uci)}
-                  className="w-full px-3 py-2 hover:bg-[var(--bg-hover)] transition-colors flex items-center gap-3 text-left"
+                  className="px-3 py-2 hover:bg-[var(--bg-hover)] transition-colors flex items-center gap-2.5"
                 >
-                  <span className="w-12 text-xs font-bold font-mono-num text-[var(--text-primary)] shrink-0">
-                    {m.san}
-                  </span>
-                  <span className="w-20 text-[11px] font-mono-num text-[var(--text-muted)] shrink-0">
-                    {m.total.toLocaleString('ru-RU')}
-                  </span>
-                  <div className="flex-1 h-3 rounded-sm overflow-hidden flex bg-black/20">
-                    <div
-                      style={{ width: `${wPct}%`, backgroundColor: '#F3F1ED' }}
-                      title={`Победа Белых: ${wPct.toFixed(0)}%`}
-                    />
-                    <div
-                      style={{ width: `${dPct}%`, backgroundColor: '#78716C' }}
-                      title={`Ничьи: ${dPct.toFixed(0)}%`}
-                    />
-                    <div
-                      style={{ width: `${bPct}%`, backgroundColor: '#1C1917' }}
-                      title={`Победа Чёрных: ${bPct.toFixed(0)}%`}
-                    />
-                  </div>
-                  <span className="w-14 text-right text-[11px] font-mono-num text-[var(--text-secondary)] shrink-0">
-                    {wPct.toFixed(0)}%
-                  </span>
-                  <Play className="w-3 h-3 text-[var(--text-muted)] shrink-0" />
-                </button>
+                  <button
+                    onClick={() => onPlayExplorerMove(m.uci)}
+                    className="flex-1 min-w-0 flex items-center gap-3 text-left"
+                  >
+                    <span className="w-12 text-xs font-bold font-mono-num text-[var(--text-primary)] shrink-0">
+                      {m.san}
+                    </span>
+                    <span className="w-16 text-[11px] font-mono-num text-[var(--text-muted)] shrink-0">
+                      {m.total.toLocaleString('ru-RU')}
+                    </span>
+                    {use6 && s6 ? (
+                      <Player6StatBar stats={s6} total={m.total} />
+                    ) : (
+                      <div className="flex-1 h-3 rounded-sm overflow-hidden flex bg-black/20">
+                        <div
+                          style={{ width: `${wPct}%`, backgroundColor: '#F3F1ED' }}
+                          title={`Победа Белых: ${wPct.toFixed(0)}%`}
+                        />
+                        <div
+                          style={{ width: `${dPct}%`, backgroundColor: '#78716C' }}
+                          title={`Ничьи: ${dPct.toFixed(0)}%`}
+                        />
+                        <div
+                          style={{ width: `${bPct}%`, backgroundColor: '#1C1917' }}
+                          title={`Победа Чёрных: ${bPct.toFixed(0)}%`}
+                        />
+                      </div>
+                    )}
+                    <span
+                      className="w-14 text-right text-[11px] font-mono-num text-[var(--text-secondary)] shrink-0"
+                      title={use6 ? 'Доля побед выбранного игрока' : 'Доля побед Белых'}
+                    >
+                      {playerWinPct.toFixed(0)}%
+                    </span>
+                    <Play className="w-3 h-3 text-[var(--text-muted)] shrink-0" />
+                  </button>
+
+                  {m.matchedGameIds && m.matchedGameIds.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => deleteGamesByIds(m.matchedGameIds || [])}
+                      className="p-1 rounded hover:bg-red-500/15 text-[var(--text-muted)] hover:text-red-400 shrink-0"
+                      title={`Удалить ${m.matchedGameIds.length} локальных партий с ходом ${m.san}`}
+                    >
+                      <Trash2 className="w-3 h-3" />
+                    </button>
+                  )}
+                </div>
               );
             })}
           </div>
@@ -775,37 +1008,142 @@ export const DatabasePanel: React.FC<DatabasePanelProps> = ({
               Реальные партии из этой позиции
             </div>
             <div className="divide-y divide-[var(--border-hairline)] border border-[var(--border-hairline)] rounded-md">
-              {(data.topGames.length > 0 ? data.topGames : data.recentGames).slice(0, 5).map((g) => (
-                <div
-                  key={g.id}
-                  className="px-3 py-2 flex items-center justify-between gap-2 text-xs"
-                >
-                  <div className="min-w-0">
-                    <div className="font-medium truncate">
-                      {g.white.name} {g.white.rating ? `(${g.white.rating})` : ''} — {g.black.name}{' '}
-                      {g.black.rating ? `(${g.black.rating})` : ''}
+              {(data.topGames.length > 0 ? data.topGames : data.recentGames).slice(0, 20).map((g) => {
+                const isDeletable = g.sourceKind === 'local' || g.sourceKind === 'history';
+                return (
+                  <div
+                    key={g.id}
+                    className="px-3 py-2 flex items-center justify-between gap-2 text-xs"
+                  >
+                    <div className="min-w-0">
+                      <div className="font-medium truncate">
+                        {g.white.name} {g.white.rating ? `(${g.white.rating})` : ''} — {g.black.name}{' '}
+                        {g.black.rating ? `(${g.black.rating})` : ''}
+                      </div>
+                      <div className="text-[11px] text-[var(--text-muted)] font-mono-num">
+                        {g.winner === 'white' ? '1-0' : g.winner === 'black' ? '0-1' : '1/2-1/2'}
+                        {g.year ? ` · ${g.year}` : ''}
+                        {g.speed ? ` · ${g.speed}` : ''}
+                        {g.sourceKind === 'history'
+                          ? ' · История'
+                          : g.sourceKind === 'local'
+                            ? ' · Лок. база'
+                            : ''}
+                      </div>
                     </div>
-                    <div className="text-[11px] text-[var(--text-muted)] font-mono-num">
-                      {g.winner === 'white' ? '1-0' : g.winner === 'black' ? '0-1' : '1/2-1/2'}
-                      {g.year ? ` · ${g.year}` : ''}
-                      {g.speed ? ` · ${g.speed}` : ''}
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        onClick={() =>
+                          handleLoadDbGame(g, `${g.white.name} — ${g.black.name}`)
+                        }
+                        disabled={loadingPgnId === g.id}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-[var(--border-strong)] bg-[var(--bg-surface-alt)] hover:bg-[var(--bg-hover)] text-[11px] font-medium"
+                      >
+                        <Download className="w-3 h-3" />
+                        {loadingPgnId === g.id ? '...' : 'Открыть'}
+                      </button>
+                      {isDeletable && (
+                        <button
+                          type="button"
+                          onClick={() => deleteGamesByIds([g.id])}
+                          className="p-1.5 rounded border border-[var(--border-hairline)] hover:border-red-500/40 hover:bg-red-500/15 text-[var(--text-muted)] hover:text-red-400"
+                          title="Удалить эту партию из базы"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      )}
                     </div>
                   </div>
-                  <button
-                    onClick={() =>
-                      handleLoadDbGame(g.id, `${g.white.name} — ${g.black.name}`)
-                    }
-                    disabled={loadingPgnId === g.id}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-[var(--border-strong)] bg-[var(--bg-surface-alt)] hover:bg-[var(--bg-hover)] text-[11px] font-medium shrink-0"
-                  >
-                    <Download className="w-3 h-3" />
-                    {loadingPgnId === g.id ? '...' : 'Открыть'}
-                  </button>
-                </div>
-              ))}
+                );
+              })}
             </div>
           </div>
         )}
+      </div>
+    </div>
+  );
+};
+
+const Player6StatBar: React.FC<{ stats: PlayerOutcomeStats6; total: number }> = ({
+  stats,
+  total,
+}) => {
+  const denom = Math.max(1, total);
+  const segments = [
+    {
+      count: stats.playerWhiteWins,
+      color: '#22C55E',
+      label: 'Победы игрока Белыми',
+    },
+    {
+      count: stats.playerBlackWins,
+      color: '#0D9488',
+      label: 'Победы игрока Чёрными',
+    },
+    {
+      count: stats.playerWhiteDraws,
+      color: '#D6D3D1',
+      label: 'Ничьи игрока Белыми',
+    },
+    {
+      count: stats.playerBlackDraws,
+      color: '#78716C',
+      label: 'Ничьи игрока Чёрными',
+    },
+    {
+      count: stats.opponentBlackWins,
+      color: '#F97316',
+      label: 'Победы соперника Чёрными',
+    },
+    {
+      count: stats.opponentWhiteWins,
+      color: '#EF4444',
+      label: 'Победы соперника Белыми',
+    },
+  ];
+  return (
+    <div className="flex-1 h-3 rounded-sm overflow-hidden flex bg-black/20">
+      {segments.map((seg, i) => {
+        if (seg.count <= 0) return null;
+        const pct = (seg.count / denom) * 100;
+        return (
+          <div
+            key={i}
+            style={{ width: `${pct}%`, backgroundColor: seg.color }}
+            title={`${seg.label}: ${seg.count} (${pct.toFixed(0)}%)`}
+          />
+        );
+      })}
+    </div>
+  );
+};
+
+const Player6StatSummary: React.FC<{ stats: PlayerOutcomeStats6; total: number }> = ({
+  stats,
+  total,
+}) => {
+  const items = [
+    { label: 'Победа Б', count: stats.playerWhiteWins, color: '#22C55E' },
+    { label: 'Победа Ч', count: stats.playerBlackWins, color: '#0D9488' },
+    { label: 'Ничья Б', count: stats.playerWhiteDraws, color: '#D6D3D1' },
+    { label: 'Ничья Ч', count: stats.playerBlackDraws, color: '#78716C' },
+    { label: 'Соперник Ч', count: stats.opponentBlackWins, color: '#F97316' },
+    { label: 'Соперник Б', count: stats.opponentWhiteWins, color: '#EF4444' },
+  ];
+  return (
+    <div className="p-2.5 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface-alt)] space-y-2">
+      <Player6StatBar stats={stats} total={total} />
+      <div className="grid grid-cols-3 sm:grid-cols-6 gap-1.5 text-[10px]">
+        {items.map((it) => (
+          <div key={it.label} className="flex items-center gap-1.5 min-w-0">
+            <span
+              className="w-2 h-2 rounded-xs shrink-0"
+              style={{ backgroundColor: it.color }}
+            />
+            <span className="text-[var(--text-muted)] truncate">{it.label}:</span>
+            <span className="font-mono-num font-bold text-[var(--text-primary)]">{it.count}</span>
+          </div>
+        ))}
       </div>
     </div>
   );

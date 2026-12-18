@@ -41,6 +41,15 @@ export interface VariationNode {
   fenAfter: string;
 }
 
+export interface SavedSideBranch {
+  id: string;
+  label: string;
+  anchorPly: number;
+  moves: VariationNode[];
+  evals?: Record<number, EvaluatedMove>;
+  createdAt: number;
+}
+
 export interface EngineLine {
   multipv: number;
   depth: number;
@@ -211,6 +220,10 @@ export interface BotConfig {
   /** Use selected online database's most frequent move while games remain */
   useOpeningBookFromDb: boolean;
   bookMoveMode: 'most_popular' | 'weighted_top3';
+  /** Prefer player's own favorite openings (online + local DB) with sharpened probability */
+  usePlayerOpeningMemory?: boolean;
+  /** Exponent k for sharpening player opening probabilities p^k (default 2.2) */
+  openingSharpeningPower?: number;
   moveDelayMs: number;
 }
 
@@ -224,6 +237,15 @@ export type TimeSpeed =
   | 'classical'
   | 'correspondence';
 
+export interface PlayerOutcomeStats6 {
+  playerWhiteWins: number;
+  playerBlackWins: number;
+  playerWhiteDraws: number;
+  playerBlackDraws: number;
+  opponentWhiteWins: number;
+  opponentBlackWins: number;
+}
+
 export interface DatabaseQueryConfig {
   source: DbSource;
   minElo: number;
@@ -235,6 +257,12 @@ export interface DatabaseQueryConfig {
   minGamesThreshold: number;
   playerUsername: string;
   playerColor: 'white' | 'black';
+  /** Optional 6-stat player filter mode combining local/history/online games regardless of color */
+  playerFilterEnabled?: boolean;
+  playerFilterName?: string;
+  playerFilterIncludeHistory?: boolean;
+  playerFilterIncludeLocal?: boolean;
+  playerFilterIncludeOnline?: boolean;
 }
 
 export interface ExplorerMoveStat {
@@ -245,10 +273,13 @@ export interface ExplorerMoveStat {
   black: number;
   total: number;
   averageRating?: number;
+  playerStats6?: PlayerOutcomeStats6;
+  matchedGameIds?: string[];
 }
 
 export interface ExplorerGameRef {
   id: string;
+  sourceKind?: 'local' | 'history' | 'online';
   winner: 'white' | 'black' | null;
   white: { name: string; rating: number };
   black: { name: string; rating: number };
@@ -266,6 +297,8 @@ export interface ExplorerResponse {
     eco: string;
     name: string;
   };
+  playerStats6?: PlayerOutcomeStats6;
+  matchedGameIds?: string[];
   moves: ExplorerMoveStat[];
   topGames: ExplorerGameRef[];
   recentGames: ExplorerGameRef[];
@@ -300,6 +333,7 @@ export interface SavedGameRecord {
   evaluatedMoves: EvaluatedMove[];
   whiteProfile?: PlayerStyleProfile;
   blackProfile?: PlayerStyleProfile;
+  sideBranches?: SavedSideBranch[];
 }
 
 export interface NativeEngineStatus {
@@ -309,16 +343,28 @@ export interface NativeEngineStatus {
   threads: number;
   maxThreads: number;
   hashMb: number;
+  poolSize?: number;
+  maxPoolSize?: number;
 }
+
+export type AnalysisMode = 'adaptive_single' | 'two_pass';
 
 export interface AppSettings {
   uiTheme: UiTheme;
   boardTheme: BoardTheme;
   pieceStyle: PieceStyle;
+  analysisMode: AnalysisMode;
   analysisDepth: number;
   quickScanDepth: number;
   quickScanOnly: boolean;
   multiPv: number;
+  adaptiveMultiPv: boolean;
+  adaptiveMultiPvThresholdCp: number;
+  smartStageSkipping: boolean;
+  openingReducedDepth: number;
+  mopupReducedDepth: number;
+  maxNodesPerMove: number;
+  workerPoolSize?: number;
   soundEnabled: boolean;
   showBestMoveArrow: boolean;
   showThreatArrows: boolean;
@@ -346,6 +392,16 @@ export interface AnalysisQueueItem {
   result?: string;
   pgn: string;
   targetDepth: number;
+  analysisMode?: AnalysisMode;
+  quickScanDepth?: number;
+  quickScanOnly?: boolean;
+  multiPv?: number;
+  adaptiveMultiPv?: boolean;
+  adaptiveMultiPvThresholdCp?: number;
+  smartStageSkipping?: boolean;
+  openingReducedDepth?: number;
+  mopupReducedDepth?: number;
+  maxNodesPerMove?: number;
   status: 'pending' | 'analyzing' | 'paused' | 'done' | 'error';
   progress?: QueueItemProgress;
   addToProfilePlayerName?: string;
@@ -355,3 +411,4 @@ export interface AnalysisQueueItem {
   createdAt: number;
   completedAt?: number;
 }
+

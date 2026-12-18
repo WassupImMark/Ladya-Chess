@@ -16,9 +16,10 @@ import {
 import {
   buildPlayerStyleProfile,
   computeHumanityScore,
+  EVENT_BASED_TRAITS,
   getEloBaselineTraits,
 } from '../utils/styleEngine';
-import { queryOpeningExplorer } from './databaseApi';
+import { queryOpeningExplorer, queryPlayerOpeningMemory } from './databaseApi';
 import { stockfishService } from './stockfishService';
 
 export interface BotMoveDecision {
@@ -137,11 +138,11 @@ export function resolveBotTraits(
   const found = profileId !== 'custom' ? profiles.find((p) => p.id === profileId) : undefined;
   const pgnElo = options?.pgnElo ?? found?.pgnElo;
 
-  // Dynamic 70% current game up to takeover ply + 30% saved profile
+  // Dynamic current game context up to 45% + saved profile (protecting rare event-based traits)
   const priorMoves = options?.evaluatedMovesBeforeTakeover ?? [];
   const playerPriorMoves = priorMoves.filter((m) => m.color === side);
   const useBlend = Boolean(botConfig.useDynamicContextBlend) && playerPriorMoves.length >= 3;
-  const currContextWeight = useBlend ? clamp(0.7 * (playerPriorMoves.length / 10), 0, 0.7) : 0;
+  const currContextWeight = useBlend ? clamp(0.45 * (playerPriorMoves.length / 10), 0, 0.45) : 0;
   const savedWeight = 1 - currContextWeight;
 
   const liveSubProfile = useBlend
@@ -179,10 +180,21 @@ export function resolveBotTraits(
     const baseTraitVal = found
       ? found.traits[k]?.value ?? eloBaseline[k]
       : manualTraits[k] ?? eloBaseline[k];
-    const liveTraitVal = liveSubProfile?.traits[k]?.value ?? null;
+    const liveMetric = liveSubProfile?.traits[k];
+    const liveTraitVal = liveMetric?.value ?? null;
 
     if (liveTraitVal !== null && currContextWeight > 0) {
-      resolvedTraits[k] = Math.round(liveTraitVal * currContextWeight + baseTraitVal * savedWeight);
+      if (EVENT_BASED_TRAITS.has(k)) {
+        // Rare tactical/sacrificial/endgame/defensive events require real samples before blending, max 25%
+        const hasRealSamples =
+          liveMetric && liveMetric.samples >= Math.max(2, liveMetric.minSamples);
+        const evWeight = hasRealSamples ? Math.min(0.25, currContextWeight) : 0;
+        resolvedTraits[k] = Math.round(
+          liveTraitVal * evWeight + baseTraitVal * (1 - evWeight)
+        );
+      } else {
+        resolvedTraits[k] = Math.round(liveTraitVal * currContextWeight + baseTraitVal * savedWeight);
+      }
     } else {
       resolvedTraits[k] = baseTraitVal;
     }
@@ -508,7 +520,59 @@ export async function chooseAdaptiveBotMove(params: {
     visitedFenCounts.set(currentKey, 1);
   }
 
-  // Step 1: Check Opening Book from selected Elo database if enabled
+  // Step 1A: Player Opening Memory with sharpened frequency distribution p^k
+  if (botConfig.usePlayerOpeningMemory !== false && plyNumber <= 24) {
+    const profileId = side === 'w' ? botConfig.whiteProfileId : botConfig.blackProfileId;
+    const foundProfile = profileId !== 'custom' ? profiles.find((p) => p.id === profileId) : undefined;
+    const memoryPlayerName =
+      foundProfile?.playerName?.replace(/\s*\((Белые|Чёрные) из партии\)$/, '').trim() || '';
+
+    if (memoryPlayerName) {
+      try {
+        const sharpeningK = botConfig.openingSharpeningPower ?? 2.2;
+        const memory = await queryPlayerOpeningMemory(
+          fen,
+          memoryPlayerName,
+          side,
+          sharpeningK
+        );
+        if (memory && memory.candidates.length > 0 && memory.totalPositions >= 1) {
+          const viableCandidates =
+            effectiveElo >= 2000
+              ? memory.candidates.filter((c) => c.rawCount >= 2 || c.sharpenedProb >= 0.45)
+              : memory.candidates;
+
+          if (viableCandidates.length > 0) {
+            const sumP = viableCandidates.reduce((s, c) => s + c.sharpenedProb, 0);
+            let roll = Math.random() * sumP;
+            let chosen = viableCandidates[0];
+            for (const c of viableCandidates) {
+              roll -= c.sharpenedProb;
+              if (roll <= 0) {
+                chosen = c;
+                break;
+              }
+            }
+            return {
+              uci: chosen.uci,
+              san: chosen.san,
+              source: 'database',
+              bookGamesCount: chosen.rawCount,
+              openingName: `Репертуар ${memory.playerName}`,
+              effectiveTargetAccuracy,
+              effectiveElo,
+              humanityScore,
+              explanation: `Любимый дебют ${memory.playerName} (${memory.source === 'online' ? 'Lichess' : memory.source === 'hybrid' ? 'Lichess + база' : 'база'}): ${chosen.san} — ${(chosen.sharpenedProb * 100).toFixed(1)}% (сырая ${chosen.rawPct.toFixed(0)}%, k=${sharpeningK.toFixed(1)}).`,
+            };
+          }
+        }
+      } catch {
+        // continue to general book / engine
+      }
+    }
+  }
+
+  // Step 1B: Check Opening Book from selected Elo database if enabled
   let bookExhausted = false;
   if (botConfig.useOpeningBookFromDb && plyNumber <= 36) {
     try {
@@ -547,8 +611,22 @@ export async function chooseAdaptiveBotMove(params: {
 
   const boardClean = fen.split(' ')[0];
   const approxPieces = boardClean.replace(/[^pnbrqkPNBRQK]/g, '').length;
-  const multiPvCount = effectiveElo < 1200 ? 10 : effectiveElo < 1800 ? 8 : 6;
-  const searchDepth = effectiveElo < 900 ? 9 : effectiveElo < 1600 ? 10 : 11;
+  const multiPvCount =
+    effectiveElo < 1200 ? 10 : effectiveElo < 1800 ? 8 : effectiveElo < 2300 ? 6 : 4;
+  const searchDepth =
+    effectiveElo < 900
+      ? 9
+      : effectiveElo < 1500
+        ? 10
+        : effectiveElo < 1900
+          ? 11
+          : effectiveElo < 2200
+            ? 12
+            : effectiveElo < 2450
+              ? 13
+              : effectiveElo < 2650
+                ? 14
+                : 15;
 
   // Step 2: Stockfish Multi-PV evaluation
   const engineLines = await stockfishService.evaluatePosition(fen, searchDepth, multiPvCount);
@@ -574,10 +652,14 @@ export async function chooseAdaptiveBotMove(params: {
   const bestMateMoves = bestHasForcedMate && engineLines[0].mate !== null ? Math.abs(engineLines[0].mate) : null;
   const maxSpotMateDepth = maxSpotMateDepthForElo(effectiveElo);
 
-  // Base Win% error tolerance derived from Elo + target accuracy
+  // Base Win% error tolerance derived from Elo + target accuracy (tightened sharply >= 2200 Elo)
+  const highEloFactor = clamp((effectiveElo - 2100) / 550, 0, 1);
   const eloRatio = clamp((2450 - effectiveElo) / 2000, 0, 1); // ~0.95 at 550 Elo -> 0 at 2450 Elo
-  const eloTolerance = 0.8 + Math.pow(eloRatio, 1.25) * 18.5; // ~18.2% at 550 Elo, ~7.5% at 1400 Elo
-  const accTolerance = Math.max(0.5, (100 - effectiveTargetAccuracy) * 0.45);
+  const eloTolerance =
+    highEloFactor > 0
+      ? 0.35 + (1 - highEloFactor) * 0.65
+      : 0.9 + Math.pow(eloRatio, 1.25) * 18.5;
+  const accTolerance = Math.max(0.3, (100 - effectiveTargetAccuracy) * (0.45 - highEloFactor * 0.18));
   let allowedLoss = botConfig.usePgnEloCap
     ? eloTolerance * 0.72 + accTolerance * 0.28
     : accTolerance;
@@ -586,15 +668,21 @@ export async function chooseAdaptiveBotMove(params: {
   const blunderComplexity = traits.blunderComplexity ?? 55;
   const consistency = traits.calculationConsistency ?? 50;
 
+  // Explicit Elo-based opening discipline (higher Elo -> far fewer opening inaccuracies even before traits)
   if (plyNumber <= 16) {
+    const opEloTightness = clamp(1.22 - ((effectiveElo - 600) / 1900) * 0.88, 0.30, 1.22);
     const opDisc = traits.openingDiscipline ?? 50;
-    allowedLoss *= 1.15 - (opDisc / 100) * 0.45;
+    allowedLoss *= opEloTightness * (1.08 - (opDisc / 100) * 0.32);
   }
 
   if (complexity < 38 && blunderComplexity >= 62 && effectiveElo >= 1200) {
     allowedLoss *= 0.55;
   } else if (complexity >= 55) {
     allowedLoss *= 1.32 - (composure / 100) * 0.65;
+  }
+
+  if (effectiveElo >= 2300) {
+    allowedLoss = Math.min(allowedLoss, 1.35 - highEloFactor * 0.65);
   }
 
   if (bestWin < 42) {
@@ -633,7 +721,8 @@ export async function chooseAdaptiveBotMove(params: {
     allowedLoss = Math.min(allowedLoss, 2.5 + clamp((2100 - effectiveElo) / 450, 0, 1) * 2.5);
   }
 
-  const overBudgetSlope = effectiveElo >= 1650 ? 3.5 : effectiveElo >= 1100 ? 2.2 : 1.35;
+  const overBudgetSlope =
+    effectiveElo >= 2200 ? 5.2 : effectiveElo >= 1650 ? 3.5 : effectiveElo >= 1100 ? 2.2 : 1.35;
 
   const scoredCandidates = engineLines.map((line, idx) => {
     const win = getMoverWinProb(line.cp, line.mate, side);
@@ -689,7 +778,10 @@ export async function chooseAdaptiveBotMove(params: {
   scoredCandidates.sort((a, b) => b.totalScore - a.totalScore);
 
   // Probabilistic Boltzmann / Softmax selection across Multi-PV lines scaled by Elo temperature
-  let temperature = 0.35 + Math.pow(eloRatio, 1.35) * 6.2;
+  let temperature =
+    highEloFactor > 0
+      ? 0.08 + (1 - highEloFactor) * 0.27
+      : 0.35 + Math.pow(eloRatio, 1.35) * 6.2;
   temperature *= 1.18 - (consistency / 100) * 0.34;
   if (overconfidentActive) {
     temperature *= 1.32;

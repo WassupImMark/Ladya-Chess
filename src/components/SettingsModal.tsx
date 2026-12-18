@@ -178,21 +178,65 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
 
             <div className="space-y-3 p-3 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface-alt)]">
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[var(--border-hairline)]">
+                <div>
+                  <div className="text-xs font-bold">Режим анализа Stockfish</div>
+                  <div className="text-[11px] text-[var(--text-muted)]">
+                    Адаптивный 1-проходный режим в 3–5 раз быстрее в пакетах с полной точностью критических ходов
+                  </div>
+                </div>
+                <div className="flex rounded-md border border-[var(--border-strong)] bg-[var(--bg-canvas)] p-0.5 text-xs">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onChangeSettings({
+                        ...settings,
+                        analysisMode: 'adaptive_single',
+                        quickScanOnly: false,
+                      })
+                    }
+                    className={`px-2.5 py-1 rounded font-medium transition-colors ${
+                      settings.analysisMode === 'adaptive_single'
+                        ? 'bg-[var(--accent-primary)] text-white'
+                        : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    Адаптивный 1-проходный
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onChangeSettings({
+                        ...settings,
+                        analysisMode: 'two_pass',
+                      })
+                    }
+                    className={`px-2.5 py-1 rounded font-medium transition-colors ${
+                      settings.analysisMode === 'two_pass'
+                        ? 'bg-[var(--accent-primary)] text-white'
+                        : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    2 прохода
+                  </button>
+                </div>
+              </div>
+
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div className="space-y-1">
                   <div className="flex items-center justify-between text-xs">
-                    <span className="font-bold">Быстрый скан (1-й проход)</span>
+                    <span className="font-bold">Целевая глубина анализа</span>
                     <span className="font-mono-num font-bold text-[var(--accent-primary)]">
-                      гл. {settings.quickScanDepth}
+                      гл. {settings.analysisDepth}
                     </span>
                   </div>
                   <input
                     type="range"
                     min={6}
-                    max={14}
-                    value={settings.quickScanDepth}
+                    max={nativeStatus?.available ? 26 : 22}
+                    value={settings.analysisDepth}
                     onChange={(e) =>
-                      onChangeSettings({ ...settings, quickScanDepth: Number(e.target.value) })
+                      onChangeSettings({ ...settings, analysisDepth: Number(e.target.value) })
                     }
                     className="w-full accent-[var(--accent-primary)]"
                   />
@@ -200,7 +244,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
                 <div className="space-y-1">
                   <div className="flex items-center justify-between text-xs">
-                    <span className="font-bold">Линии движка (MultiPV)</span>
+                    <span className="font-bold">Макс. линий (MultiPV)</span>
                     <span className="font-mono-num font-bold text-[var(--accent-primary)]">
                       {settings.multiPv}
                     </span>
@@ -218,50 +262,184 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
               </div>
 
-              <div className="space-y-1">
-                <div className="flex items-center justify-between text-xs">
-                  <span className="font-bold">Глубина 2-го прохода (уточнение критических позиций)</span>
-                  <span className="font-mono-num font-bold text-[var(--accent-primary)]">
-                    {settings.quickScanOnly ? 'Откл.' : `гл. ${settings.analysisDepth}`}
-                  </span>
-                </div>
-                <input
-                  type="range"
-                  min={12}
-                  max={nativeStatus?.available ? 26 : 22}
-                  disabled={settings.quickScanOnly}
-                  value={settings.analysisDepth}
-                  onChange={(e) =>
-                    onChangeSettings({ ...settings, analysisDepth: Number(e.target.value) })
-                  }
-                  className="w-full accent-[var(--accent-primary)] disabled:opacity-40"
-                />
-              </div>
-
-              <label className="flex items-center justify-between gap-2 pt-1 border-t border-[var(--border-hairline)] text-xs cursor-pointer">
-                <div>
-                  <div className="font-semibold">Только быстрый скан (1 проход)</div>
-                  <div className="text-[11px] text-[var(--text-muted)]">
-                    Пропускает глубокий 2-й проход — идеально для мгновенной проверки длинных партий
+              {settings.analysisMode === 'two_pass' && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1 border-t border-[var(--border-hairline)]">
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="font-semibold">Быстрый скан (1-й проход)</span>
+                      <span className="font-mono-num font-bold text-[var(--accent-primary)]">
+                        гл. {settings.quickScanDepth}
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={6}
+                      max={18}
+                      value={settings.quickScanDepth}
+                      onChange={(e) =>
+                        onChangeSettings({ ...settings, quickScanDepth: Number(e.target.value) })
+                      }
+                      className="w-full accent-[var(--accent-primary)]"
+                    />
                   </div>
+
+                  <label className="flex items-center justify-between gap-2 text-xs cursor-pointer">
+                    <div>
+                      <div className="font-semibold">Только быстрый скан</div>
+                      <div className="text-[11px] text-[var(--text-muted)]">
+                        Без 2-го уточняющего прохода
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={settings.quickScanOnly}
+                      onChange={(e) =>
+                        onChangeSettings({ ...settings, quickScanOnly: e.target.checked })
+                      }
+                      className="accent-[var(--accent-primary)] w-4 h-4 shrink-0"
+                    />
+                  </label>
                 </div>
-                <input
-                  type="checkbox"
-                  checked={settings.quickScanOnly}
-                  onChange={(e) =>
-                    onChangeSettings({ ...settings, quickScanOnly: e.target.checked })
-                  }
-                  className="accent-[var(--accent-primary)] w-4 h-4 shrink-0"
-                />
-              </label>
+              )}
+
+              {/* Adaptive MultiPV & Smart Stage Skipping */}
+              <div className="space-y-2.5 pt-2 border-t border-[var(--border-hairline)]">
+                <label className="flex items-center justify-between gap-2 text-xs cursor-pointer">
+                  <div>
+                    <div className="font-semibold">Адаптивный MultiPV (1 → {Math.max(3, settings.multiPv)})</div>
+                    <div className="text-[11px] text-[var(--text-muted)]">
+                      Оценивает MultiPV=1 по умолчанию, расширяет до MultiPV≥3 при отклонении или в острых позициях
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={settings.adaptiveMultiPv}
+                    onChange={(e) =>
+                      onChangeSettings({ ...settings, adaptiveMultiPv: e.target.checked })
+                    }
+                    className="accent-[var(--accent-primary)] w-4 h-4 shrink-0"
+                  />
+                </label>
+
+                {settings.adaptiveMultiPv && (
+                  <div className="space-y-1 pl-2 border-l-2 border-[var(--accent-primary)]/40">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span className="text-[var(--text-secondary)]">Порог включения MultiPV</span>
+                      <span className="font-mono-num font-bold text-[var(--accent-primary)]">
+                        {settings.adaptiveMultiPvThresholdCp} сП
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={5}
+                      max={60}
+                      step={5}
+                      value={settings.adaptiveMultiPvThresholdCp}
+                      onChange={(e) =>
+                        onChangeSettings({
+                          ...settings,
+                          adaptiveMultiPvThresholdCp: Number(e.target.value),
+                        })
+                      }
+                      className="w-full accent-[var(--accent-primary)]"
+                    />
+                  </div>
+                )}
+
+                <label className="flex items-center justify-between gap-2 text-xs cursor-pointer">
+                  <div>
+                    <div className="font-semibold">Умное ускорение дебюта и добивания</div>
+                    <div className="text-[11px] text-[var(--text-muted)]">
+                      Пониженная глубина на спокойных первых 6 ходах (|оценка| ≤ 1.5) и при перевесе &gt; 6.0 / эндшпиле ≤ 5 фигур
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={settings.smartStageSkipping}
+                    onChange={(e) =>
+                      onChangeSettings({ ...settings, smartStageSkipping: e.target.checked })
+                    }
+                    className="accent-[var(--accent-primary)] w-4 h-4 shrink-0"
+                  />
+                </label>
+
+                {settings.smartStageSkipping && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pl-2 border-l-2 border-[var(--accent-primary)]/40">
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className="text-[var(--text-secondary)]">Глубина дебюта (1–6 ход)</span>
+                        <span className="font-mono-num font-bold text-[var(--accent-primary)]">
+                          гл. {settings.openingReducedDepth}
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={6}
+                        max={14}
+                        value={settings.openingReducedDepth}
+                        onChange={(e) =>
+                          onChangeSettings({
+                            ...settings,
+                            openingReducedDepth: Number(e.target.value),
+                          })
+                        }
+                        className="w-full accent-[var(--accent-primary)]"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className="text-[var(--text-secondary)]">Глубина добивания</span>
+                        <span className="font-mono-num font-bold text-[var(--accent-primary)]">
+                          гл. {settings.mopupReducedDepth}
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={6}
+                        max={14}
+                        value={settings.mopupReducedDepth}
+                        onChange={(e) =>
+                          onChangeSettings({
+                            ...settings,
+                            mopupReducedDepth: Number(e.target.value),
+                          })
+                        }
+                        className="w-full accent-[var(--accent-primary)]"
+                      />
+                    </div>
+                  </div>
+                )}
+
+                <div className="space-y-1 pt-1">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-semibold">Лимит узлов на ход (Nodes Cap)</span>
+                    <span className="font-mono-num font-bold text-[var(--accent-primary)]">
+                      {settings.maxNodesPerMove === 0
+                        ? 'Без лимита'
+                        : `${Math.round(settings.maxNodesPerMove / 1000)}k узлов`}
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={1000000}
+                    step={50000}
+                    value={settings.maxNodesPerMove}
+                    onChange={(e) =>
+                      onChangeSettings({ ...settings, maxNodesPerMove: Number(e.target.value) })
+                    }
+                    className="w-full accent-[var(--accent-primary)]"
+                  />
+                </div>
+              </div>
             </div>
 
-            {/* Native Desktop Engine Card */}
+            {/* Native Desktop Engine & Pool Card */}
             <div className="p-3 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface-alt)] space-y-2.5">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2 text-xs font-bold">
                   <Cpu className="w-4 h-4 text-[var(--accent-primary)]" />
-                  <span>Движок анализа на ПК</span>
+                  <span>Движок и пул процессов</span>
                 </div>
                 <span
                   className={`text-[11px] font-semibold ${
@@ -269,8 +447,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   }`}
                 >
                   {nativeStatus?.available
-                    ? 'Нативный Stockfish активен'
-                    : 'Браузерный WASM (1 поток)'}
+                    ? 'Нативный Stockfish активен (серверный фон)'
+                    : 'Браузерный WASM пул'}
                 </span>
               </div>
 
@@ -279,10 +457,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <div className="text-[11px] text-[var(--text-muted)]">
                     Движок: <span className="text-[var(--text-primary)] font-medium">{nativeStatus.engineName}</span>
                   </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                     <div className="space-y-1">
                       <div className="flex items-center justify-between text-[11px]">
-                        <span className="text-[var(--text-secondary)]">Потоки (Threads)</span>
+                        <span className="text-[var(--text-secondary)]">Потоки / процесс</span>
                         <span className="font-mono-num font-bold text-[var(--accent-primary)]">
                           {settings.nativeThreads ?? nativeStatus.threads} / {nativeStatus.maxThreads}
                         </span>
@@ -301,7 +479,37 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           stockfishService
                             .configureNativeEngine(
                               nextThreads,
-                              settings.nativeHashMb ?? nativeStatus.hashMb
+                              settings.nativeHashMb ?? nativeStatus.hashMb,
+                              settings.workerPoolSize ?? nativeStatus.poolSize
+                            )
+                            .then((st) => setNativeStatus(st));
+                        }}
+                        className="w-full accent-[var(--accent-primary)]"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className="text-[var(--text-secondary)]">Пул партий</span>
+                        <span className="font-mono-num font-bold text-[var(--accent-primary)]">
+                          {settings.workerPoolSize ?? nativeStatus.poolSize ?? 2} / {nativeStatus.maxPoolSize ?? 6}
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={1}
+                        max={nativeStatus.maxPoolSize ?? 6}
+                        value={Math.min(
+                          nativeStatus.maxPoolSize ?? 6,
+                          settings.workerPoolSize ?? nativeStatus.poolSize ?? 2
+                        )}
+                        onChange={(e) => {
+                          const nextPool = Number(e.target.value);
+                          onChangeSettings({ ...settings, workerPoolSize: nextPool });
+                          stockfishService
+                            .configureNativeEngine(
+                              settings.nativeThreads ?? nativeStatus.threads,
+                              settings.nativeHashMb ?? nativeStatus.hashMb,
+                              nextPool
                             )
                             .then((st) => setNativeStatus(st));
                         }}
@@ -327,7 +535,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           stockfishService
                             .configureNativeEngine(
                               settings.nativeThreads ?? nativeStatus.threads,
-                              nextHash
+                              nextHash,
+                              settings.workerPoolSize ?? nativeStatus.poolSize
                             )
                             .then((st) => setNativeStatus(st));
                         }}
@@ -337,9 +546,31 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
                 </div>
               ) : (
-                <p className="text-[11px] text-[var(--text-muted)]">
-                  Сейчас используется встроенный однопоточный движок браузера. При локальном запуске на Windows автоматически подключится ваш Stockfish.
-                </p>
+                <div className="space-y-2">
+                  <p className="text-[11px] text-[var(--text-muted)]">
+                    В браузере используется пул WASM-воркеров с автоперезапуском при зависании. При локальном запуске на ПК автоматически подключится нативный Stockfish.
+                  </p>
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span className="text-[var(--text-secondary)]">Параллельные WASM-воркеры</span>
+                      <span className="font-mono-num font-bold text-[var(--accent-primary)]">
+                        {settings.workerPoolSize ?? 2} / 4
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={1}
+                      max={4}
+                      value={Math.min(4, settings.workerPoolSize ?? 2)}
+                      onChange={(e) => {
+                        const nextPool = Number(e.target.value);
+                        onChangeSettings({ ...settings, workerPoolSize: nextPool });
+                        stockfishService.setWasmPoolSize(nextPool);
+                      }}
+                      className="w-full accent-[var(--accent-primary)]"
+                    />
+                  </div>
+                </div>
               )}
             </div>
           </div>

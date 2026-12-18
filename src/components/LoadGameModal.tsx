@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Chess } from 'chess.js';
 import {
   Upload,
@@ -12,8 +12,9 @@ import {
   Play,
   UserCheck,
 } from 'lucide-react';
-import { ImportedPlayerGame } from '../types/chess';
+import { AnalysisMode, AppSettings, ImportedPlayerGame } from '../types/chess';
 import { SAMPLE_GAMES } from '../data/sampleGames';
+import { loadSettings } from '../services/storage';
 import {
   fetchChessComUserGames,
   fetchLichessUserGames,
@@ -23,6 +24,7 @@ import {
 interface LoadGameModalProps {
   open: boolean;
   onClose: () => void;
+  defaultSettings?: AppSettings;
   onLoadPgn: (
     pgn: string,
     title?: string,
@@ -40,6 +42,10 @@ interface LoadGameModalProps {
       result?: string;
       pgn: string;
       targetDepth?: number;
+      analysisMode?: AnalysisMode;
+      adaptiveMultiPv?: boolean;
+      smartStageSkipping?: boolean;
+      maxNodesPerMove?: number;
       addToProfilePlayerName?: string;
       addToProfileColor?: 'w' | 'b';
     }>,
@@ -52,10 +58,12 @@ type TabType = 'pgn' | 'player' | 'batch_pgn' | 'presets';
 export const LoadGameModal: React.FC<LoadGameModalProps> = ({
   open,
   onClose,
+  defaultSettings,
   onLoadPgn,
   onLoadFen,
   onEnqueueBatch,
 }) => {
+  const effectiveSettings = defaultSettings ?? loadSettings();
   const [tab, setTab] = useState<TabType>('pgn');
   const [textInput, setTextInput] = useState('');
   const [customWhite, setCustomWhite] = useState('');
@@ -65,7 +73,7 @@ export const LoadGameModal: React.FC<LoadGameModalProps> = ({
   // Player search tab
   const [platform, setPlatform] = useState<'lichess' | 'chesscom'>('lichess');
   const [username, setUsername] = useState('');
-  const [fetchCount, setFetchCount] = useState<number>(20);
+  const [fetchCount, setFetchCount] = useState<number>(50);
   const [loadingGames, setLoadingGames] = useState(false);
   const [playerGames, setPlayerGames] = useState<ImportedPlayerGame[]>([]);
   const [selectedPlayerGameIds, setSelectedPlayerGameIds] = useState<Set<string>>(new Set());
@@ -75,10 +83,30 @@ export const LoadGameModal: React.FC<LoadGameModalProps> = ({
   const [batchParsedGames, setBatchParsedGames] = useState<ImportedPlayerGame[]>([]);
   const [selectedBatchGameIds, setSelectedBatchGameIds] = useState<Set<string>>(new Set());
 
-  // Common batch settings
-  const [batchTargetDepth, setBatchTargetDepth] = useState<number>(14);
+  // Common batch settings inherited from global settings
+  const [batchTargetDepth, setBatchTargetDepth] = useState<number>(effectiveSettings.analysisDepth);
+  const [batchAnalysisMode, setBatchAnalysisMode] = useState<AnalysisMode>(
+    effectiveSettings.analysisMode
+  );
+  const [batchAdaptiveMultiPv, setBatchAdaptiveMultiPv] = useState<boolean>(
+    effectiveSettings.adaptiveMultiPv
+  );
+  const [batchSmartSkipping, setBatchSmartSkipping] = useState<boolean>(
+    effectiveSettings.smartStageSkipping
+  );
+  const [batchMaxNodes, setBatchMaxNodes] = useState<number>(effectiveSettings.maxNodesPerMove);
   const [batchProfilePlayer, setBatchProfilePlayer] = useState('');
   const [batchProfileColor, setBatchProfileColor] = useState<'auto' | 'w' | 'b'>('auto');
+
+  useEffect(() => {
+    if (!open) return;
+    const s = defaultSettings ?? loadSettings();
+    setBatchTargetDepth(s.analysisDepth);
+    setBatchAnalysisMode(s.analysisMode);
+    setBatchAdaptiveMultiPv(s.adaptiveMultiPv);
+    setBatchSmartSkipping(s.smartStageSkipping);
+    setBatchMaxNodes(s.maxNodesPerMove);
+  }, [open, defaultSettings]);
 
   if (!open) return null;
 
@@ -238,6 +266,10 @@ export const LoadGameModal: React.FC<LoadGameModalProps> = ({
         result: g.result,
         pgn: g.pgn,
         targetDepth: batchTargetDepth,
+        analysisMode: batchAnalysisMode,
+        adaptiveMultiPv: batchAdaptiveMultiPv,
+        smartStageSkipping: batchSmartSkipping,
+        maxNodesPerMove: batchMaxNodes,
         addToProfilePlayerName: playerName,
         addToProfileColor: forcedColor,
       })),
@@ -246,6 +278,59 @@ export const LoadGameModal: React.FC<LoadGameModalProps> = ({
 
     onClose();
   };
+
+  const renderBatchOptionsBar = () => (
+    <div className="p-2.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 text-[11px]">
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-[var(--text-muted)]">Глубина:</span>
+        <div className="flex items-center gap-1.5">
+          <input
+            type="range"
+            min={6}
+            max={26}
+            value={batchTargetDepth}
+            onChange={(e) => setBatchTargetDepth(Number(e.target.value))}
+            className="w-20 accent-[var(--accent-primary)]"
+          />
+          <span className="font-mono-num font-bold text-[var(--accent-primary)] w-6 text-right">
+            {batchTargetDepth}
+          </span>
+        </div>
+      </div>
+
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-[var(--text-muted)]">Режим:</span>
+        <select
+          value={batchAnalysisMode}
+          onChange={(e) => setBatchAnalysisMode(e.target.value as AnalysisMode)}
+          className="px-2 py-1 rounded border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[11px] text-[var(--text-primary)]"
+        >
+          <option value="adaptive_single">1-проходный (быстр.)</option>
+          <option value="two_pass">2-проходный</option>
+        </select>
+      </div>
+
+      <label className="flex items-center justify-between gap-2 cursor-pointer">
+        <span className="text-[var(--text-secondary)]">Адапт. MultiPV</span>
+        <input
+          type="checkbox"
+          checked={batchAdaptiveMultiPv}
+          onChange={(e) => setBatchAdaptiveMultiPv(e.target.checked)}
+          className="accent-[var(--accent-primary)] w-3.5 h-3.5"
+        />
+      </label>
+
+      <label className="flex items-center justify-between gap-2 cursor-pointer">
+        <span className="text-[var(--text-secondary)]">Умный пропуск стадий</span>
+        <input
+          type="checkbox"
+          checked={batchSmartSkipping}
+          onChange={(e) => setBatchSmartSkipping(e.target.checked)}
+          className="accent-[var(--accent-primary)] w-3.5 h-3.5"
+        />
+      </label>
+    </div>
+  );
 
   return (
     <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-3 sm:p-5">
@@ -491,20 +576,13 @@ export const LoadGameModal: React.FC<LoadGameModalProps> = ({
                     </div>
 
                     <div className="flex items-center gap-3">
-                      <div className="flex items-center gap-1.5">
-                        <span className="text-[11px] text-[var(--text-muted)]">Глубина:</span>
-                        <select
-                          value={batchTargetDepth}
-                          onChange={(e) => setBatchTargetDepth(Number(e.target.value))}
-                          className="px-2 py-1 rounded border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-xs text-[var(--text-primary)] font-mono-num"
-                        >
-                          <option value={10}>10 (Быстрая)</option>
-                          <option value={14}>14 (Стандарт)</option>
-                          <option value={18}>18 (Глубокая)</option>
-                        </select>
-                      </div>
+                      <span className="text-[11px] text-[var(--text-muted)] font-mono-num">
+                        Лимит узлов: {batchMaxNodes === 0 ? 'нет' : `${Math.round(batchMaxNodes / 1000)}k`}
+                      </span>
                     </div>
                   </div>
+
+                  {renderBatchOptionsBar()}
 
                   {/* Profile Association Setting */}
                   <div className="p-3 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] flex flex-wrap items-center gap-3 text-xs">
@@ -652,9 +730,11 @@ export const LoadGameModal: React.FC<LoadGameModalProps> = ({
                   className="px-2.5 py-2 rounded-md border border-[var(--border-strong)] bg-[var(--bg-canvas)] text-xs text-[var(--text-primary)]"
                 >
                   <option value={10}>10 партий</option>
-                  <option value={20}>20 партий</option>
-                  <option value={30}>30 партий</option>
+                  <option value={25}>25 партий</option>
                   <option value={50}>50 партий</option>
+                  <option value={100}>100 партий</option>
+                  <option value={250}>250 партий</option>
+                  <option value={500}>500 партий</option>
                 </select>
 
                 <button
@@ -701,20 +781,13 @@ export const LoadGameModal: React.FC<LoadGameModalProps> = ({
                     </button>
 
                     <div className="flex items-center gap-3">
-                      <div className="flex items-center gap-1.5">
-                        <span className="text-[11px] text-[var(--text-muted)]">Глубина:</span>
-                        <select
-                          value={batchTargetDepth}
-                          onChange={(e) => setBatchTargetDepth(Number(e.target.value))}
-                          className="px-2 py-1 rounded border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-xs text-[var(--text-primary)] font-mono-num"
-                        >
-                          <option value={10}>10 (Быстрая)</option>
-                          <option value={14}>14 (Стандарт)</option>
-                          <option value={18}>18 (Глубокая)</option>
-                        </select>
-                      </div>
+                      <span className="text-[11px] text-[var(--text-muted)] font-mono-num">
+                        Лимит узлов: {batchMaxNodes === 0 ? 'нет' : `${Math.round(batchMaxNodes / 1000)}k`}
+                      </span>
                     </div>
                   </div>
+
+                  {renderBatchOptionsBar()}
 
                   {/* Profile Association Setting */}
                   <div className="p-3 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] flex flex-wrap items-center gap-3 text-xs">

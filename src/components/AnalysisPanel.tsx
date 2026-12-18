@@ -14,15 +14,19 @@ import {
   ListTree,
   ArrowRight,
   Download,
-  Undo2,
   GitBranch,
   Check,
+  Trash2,
+  BookmarkPlus,
+  ArrowUpRight,
+  Save,
 } from 'lucide-react';
 import {
   EngineLine,
   EvaluatedMove,
   MoveClass,
   PlayerStyleProfile,
+  SavedSideBranch,
   VariationNode,
 } from '../types/chess';
 import { AnalysisProgress } from '../services/gameAnalyzer';
@@ -76,6 +80,14 @@ interface AnalysisPanelProps {
   isEvaluatingVariationMove: boolean;
   onSelectVariationStep: (step: number) => void;
   onExitVariation: () => void;
+  // Saved branches & branch promotion
+  sideBranches?: SavedSideBranch[];
+  onPromoteVariation?: () => void;
+  onSaveVariationAsGame?: () => void;
+  onReturnFromVariationSaveBranch?: () => void;
+  onDeleteVariation?: () => void;
+  onOpenSideBranch?: (branchId: string) => void;
+  onDeleteSideBranch?: (branchId: string) => void;
   // PGN export
   onExportPgn: (mode: 'clean' | 'annotated') => void;
 }
@@ -238,6 +250,13 @@ export const AnalysisPanel: React.FC<AnalysisPanelProps> = ({
   isEvaluatingVariationMove,
   onSelectVariationStep,
   onExitVariation,
+  sideBranches = [],
+  onPromoteVariation,
+  onSaveVariationAsGame,
+  onReturnFromVariationSaveBranch,
+  onDeleteVariation,
+  onOpenSideBranch,
+  onDeleteSideBranch,
   onExportPgn,
 }) => {
   const [subView, setSubView] = useState<'notation' | 'report'>('notation');
@@ -834,7 +853,7 @@ export const AnalysisPanel: React.FC<AnalysisPanelProps> = ({
                   <GitBranch className="w-3.5 h-3.5 text-[var(--accent-primary)] shrink-0" />
                   <span>Вариант от {anchorLabel}</span>
                 </div>
-                <div className="flex items-center gap-1.5">
+                <div className="flex flex-wrap items-center gap-1.5">
                   <button
                     onClick={() =>
                       variationStep > 1
@@ -845,12 +864,43 @@ export const AnalysisPanel: React.FC<AnalysisPanelProps> = ({
                   >
                     Шаг назад
                   </button>
+                  {onPromoteVariation && (
+                    <button
+                      onClick={onPromoteVariation}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-semibold whitespace-nowrap"
+                      title="Сохранить старую основную линию как отдельную партию и сделать этот вариант основным"
+                    >
+                      <ArrowUpRight className="w-3 h-3" />
+                      Сделать основным
+                    </button>
+                  )}
+                  {onReturnFromVariationSaveBranch && (
+                    <button
+                      onClick={onReturnFromVariationSaveBranch}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] text-white text-[11px] font-semibold whitespace-nowrap"
+                      title="Вернуться к основной линии, сохранив этот вариант как ветку"
+                    >
+                      <BookmarkPlus className="w-3 h-3" />
+                      Вернуться (сохр. ветку)
+                    </button>
+                  )}
+                  {onSaveVariationAsGame && (
+                    <button
+                      onClick={onSaveVariationAsGame}
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] text-[11px] font-medium whitespace-nowrap"
+                      title="Сохранить эту ветку как отдельную партию в историю"
+                    >
+                      <Save className="w-3 h-3" />
+                      Как партию
+                    </button>
+                  )}
                   <button
-                    onClick={onExitVariation}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] text-white text-[11px] font-semibold whitespace-nowrap"
+                    onClick={onDeleteVariation ?? onExitVariation}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded border border-red-500/35 bg-red-500/10 hover:bg-red-500/20 text-red-300 text-[11px] font-medium whitespace-nowrap"
+                    title="Удалить текущий вариант и вернуться к основной линии"
                   >
-                    <Undo2 className="w-3 h-3" />
-                    Вернуться к партии
+                    <Trash2 className="w-3 h-3" />
+                    Удалить
                   </button>
                 </div>
               </div>
@@ -926,6 +976,43 @@ export const AnalysisPanel: React.FC<AnalysisPanelProps> = ({
                     : 'Оценка хода появится автоматически'}
                 </div>
               )}
+            </div>
+          )}
+
+          {/* Saved Side Branches Strip */}
+          {sideBranches.length > 0 && (
+            <div className="px-4 py-2 border-b border-[var(--border-hairline)] bg-[var(--bg-surface-alt)] space-y-1.5">
+              <div className="text-[11px] font-semibold text-[var(--text-muted)] flex items-center gap-1.5">
+                <GitBranch className="w-3 h-3 text-[var(--accent-primary)]" />
+                <span>Сохранённые ветки ({sideBranches.length})</span>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {sideBranches.map((br) => (
+                  <div
+                    key={br.id}
+                    className="inline-flex items-center rounded border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[11px] overflow-hidden"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => onOpenSideBranch?.(br.id)}
+                      className="px-2 py-1 hover:bg-[var(--bg-hover)] text-[var(--text-primary)] font-medium truncate max-w-[200px]"
+                      title={`Открыть ветку: ${br.label}`}
+                    >
+                      {br.label} ({br.moves.length})
+                    </button>
+                    {onDeleteSideBranch && (
+                      <button
+                        type="button"
+                        onClick={() => onDeleteSideBranch(br.id)}
+                        className="px-1.5 py-1 border-l border-[var(--border-hairline)] text-[var(--text-muted)] hover:text-red-400 hover:bg-red-500/10"
+                        title="Удалить ветку"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
             </div>
           )}
 

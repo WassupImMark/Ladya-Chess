@@ -21,6 +21,8 @@ export interface NativeEngineStatus {
   threads: number;
   maxThreads: number;
   hashMb: number;
+  poolSize: number;
+  maxPoolSize: number;
 }
 
 function pvUciToSan(fen: string, pvUci: string[]): string[] {
@@ -91,16 +93,20 @@ function resolveNativeBinaryPath(): string | null {
 
 interface PendingSearch {
   id: number;
+  sessionId?: string;
   fen: string;
   depth: number;
   multiPv: number;
+  maxNodes: number;
   cancelled: boolean;
+  timeoutId?: ReturnType<typeof setTimeout>;
   resolve: (lines: NativeEngineLine[]) => void;
   reject: (err: Error) => void;
 }
 
 interface QueuedItem {
   id: number;
+  sessionId?: string;
   cancelled: boolean;
   run: () => Promise<void>;
   cancel: () => void;
@@ -113,35 +119,42 @@ export class NativeStockfishCancelledError extends Error {
   }
 }
 
-class NativeStockfishService {
+/**
+ * Single persistent Stockfish child process worker.
+ * Stays alive across moves and games; only emits `ucinewgame` when switching game sessionId.
+ */
+class NativeStockfishWorker {
   private proc: ChildProcessWithoutNullStreams | null = null;
   private ready = false;
   private initPromise: Promise<void> | null = null;
-  private engineName: string | null = null;
+  public engineName: string | null = null;
   private resolvedPath: string | null = null;
   private activeSearch: PendingSearch | null = null;
   private currentLines: Map<number, NativeEngineLine> = new Map();
   private queue: QueuedItem[] = [];
   private processingQueue = false;
-  private nextId = 1;
 
-  private maxThreads = Math.max(1, os.cpus().length || 4);
-  private threads = this.clampThreads(
-    Number(process.env['STOCKFISH_THREADS']) || Math.max(1, this.maxThreads - 1)
-  );
-  private hashMb = this.clampHash(Number(process.env['STOCKFISH_HASH']) || 256);
-  private currentMultiPv = 4;
-  private appliedThreads = this.threads;
-  private appliedHashMb = this.hashMb;
+  private threads: number;
+  private hashMb: number;
+  private currentMultiPv = 1;
+  private appliedThreads: number;
+  private appliedHashMb: number;
+  private lastSessionId: string | null = null;
+  private awaitingReadyResolve: (() => void) | null = null;
 
-  private clampThreads(value: number): number {
-    if (!Number.isFinite(value)) return 1;
-    return Math.max(1, Math.min(this.maxThreads, Math.round(value)));
+  constructor(threads: number, hashMb: number) {
+    this.threads = threads;
+    this.hashMb = hashMb;
+    this.appliedThreads = threads;
+    this.appliedHashMb = hashMb;
   }
 
-  private clampHash(value: number): number {
-    if (!Number.isFinite(value)) return 256;
-    return Math.max(16, Math.min(2048, Math.round(value)));
+  public getLoad(): number {
+    return this.queue.length + (this.activeSearch ? 1 : 0);
+  }
+
+  public isBusy(): boolean {
+    return this.activeSearch !== null || this.queue.length > 0;
   }
 
   private sendCommand(cmd: string): void {
@@ -150,10 +163,17 @@ class NativeStockfishService {
     }
   }
 
-  private cleanupProcess(): void {
+  public cleanupProcess(): void {
     if (this.proc) {
       try {
-        this.proc.kill();
+        if (this.proc.stdin.writable) {
+          this.proc.stdin.write('quit\n');
+        }
+      } catch {
+        // ignore
+      }
+      try {
+        this.proc.kill('SIGTERM');
       } catch {
         // ignore
       }
@@ -161,54 +181,23 @@ class NativeStockfishService {
     }
     this.ready = false;
     this.initPromise = null;
+    this.lastSessionId = null;
+    this.currentMultiPv = 1;
+    if (this.awaitingReadyResolve) {
+      this.awaitingReadyResolve();
+      this.awaitingReadyResolve = null;
+    }
     if (this.activeSearch) {
-      this.activeSearch.reject(new Error('Процесс Stockfish остановлен'));
+      if (this.activeSearch.timeoutId) {
+        clearTimeout(this.activeSearch.timeoutId);
+      }
+      this.activeSearch.reject(new NativeStockfishCancelledError());
       this.activeSearch = null;
     }
     this.currentLines.clear();
   }
 
-  async getStatus(): Promise<NativeEngineStatus> {
-    const binPath = resolveNativeBinaryPath();
-    if (!binPath) {
-      return {
-        available: false,
-        engineName: null,
-        binaryPathConfigured: false,
-        threads: this.threads,
-        maxThreads: this.maxThreads,
-        hashMb: this.hashMb,
-      };
-    }
-
-    try {
-      await this.ensureReady();
-      return {
-        available: true,
-        engineName: this.engineName || path.basename(binPath),
-        binaryPathConfigured: true,
-        threads: this.threads,
-        maxThreads: this.maxThreads,
-        hashMb: this.hashMb,
-      };
-    } catch {
-      return {
-        available: false,
-        engineName: null,
-        binaryPathConfigured: true,
-        threads: this.threads,
-        maxThreads: this.maxThreads,
-        hashMb: this.hashMb,
-      };
-    }
-  }
-
-  async ensureReady(): Promise<void> {
-    const binPath = resolveNativeBinaryPath();
-    if (!binPath) {
-      throw new Error('Локальный Stockfish не найден');
-    }
-
+  async ensureReady(binPath: string): Promise<void> {
     if (this.ready && this.proc && this.resolvedPath === binPath) {
       return;
     }
@@ -265,11 +254,18 @@ class NativeStockfishService {
             return;
           }
 
+          if (line === 'readyok' && this.awaitingReadyResolve) {
+            const r = this.awaitingReadyResolve;
+            this.awaitingReadyResolve = null;
+            r();
+            return;
+          }
+
           this.handleEngineLine(line);
         });
 
         child.stderr.on('data', () => {
-          // Stockfish occasionally writes non-fatal notices; ignore unless process exits
+          // ignore non-fatal notices
         });
 
         child.on('error', (err) => {
@@ -296,6 +292,31 @@ class NativeStockfishService {
     });
 
     return this.initPromise;
+  }
+
+  private waitReady(timeoutMs = 5000): Promise<boolean> {
+    return new Promise<boolean>((resolve) => {
+      if (!this.proc || !this.ready) {
+        resolve(false);
+        return;
+      }
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        this.awaitingReadyResolve = null;
+        this.cleanupProcess();
+        resolve(false);
+      }, timeoutMs);
+
+      this.awaitingReadyResolve = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(true);
+      };
+      this.sendCommand('isready');
+    });
   }
 
   private handleEngineLine(line: string): void {
@@ -339,6 +360,9 @@ class NativeStockfishService {
       });
     } else if (line.startsWith('bestmove')) {
       const finished = this.activeSearch;
+      if (finished.timeoutId) {
+        clearTimeout(finished.timeoutId);
+      }
       const collected = Array.from(this.currentLines.values()).sort(
         (a, b) => a.multipv - b.multipv
       );
@@ -364,13 +388,9 @@ class NativeStockfishService {
     this.processingQueue = false;
   }
 
-  async setConfig(threads?: number, hashMb?: number): Promise<NativeEngineStatus> {
-    if (typeof threads === 'number') {
-      this.threads = this.clampThreads(threads);
-    }
-    if (typeof hashMb === 'number') {
-      this.hashMb = this.clampHash(hashMb);
-    }
+  public updateConfig(threads: number, hashMb: number): void {
+    this.threads = threads;
+    this.hashMb = hashMb;
     if (this.ready && !this.activeSearch) {
       if (this.appliedThreads !== this.threads) {
         this.sendCommand(`setoption name Threads value ${this.threads}`);
@@ -381,10 +401,9 @@ class NativeStockfishService {
         this.appliedHashMb = this.hashMb;
       }
     }
-    return this.getStatus();
   }
 
-  cancelAll(): void {
+  public cancelAll(): void {
     while (this.queue.length > 0) {
       const item = this.queue.pop();
       item?.cancel();
@@ -395,28 +414,341 @@ class NativeStockfishService {
     }
   }
 
-  cancelRequest(requestId: number): void {
+  public cancelRequest(requestId: number): boolean {
+    let found = false;
     for (const item of this.queue) {
       if (item.id === requestId) {
         item.cancel();
+        found = true;
       }
     }
     if (this.activeSearch && this.activeSearch.id === requestId) {
       this.activeSearch.cancelled = true;
       this.sendCommand('stop');
+      found = true;
+    }
+    return found;
+  }
+
+  public cancelSession(sessionId: string): void {
+    for (const item of this.queue) {
+      if (item.sessionId === sessionId) {
+        item.cancel();
+      }
+    }
+    if (this.activeSearch && this.activeSearch.sessionId === sessionId) {
+      this.activeSearch.cancelled = true;
+      this.sendCommand('stop');
+    }
+  }
+
+  public enqueueEvaluation(
+    binPath: string,
+    requestId: number,
+    safeFen: string,
+    safeDepth: number,
+    safeMultiPv: number,
+    safeMaxNodes: number,
+    sessionId?: string
+  ): Promise<NativeEngineLine[]> {
+    return new Promise<NativeEngineLine[]>((resolve, reject) => {
+      const item: QueuedItem = {
+        id: requestId,
+        sessionId,
+        cancelled: false,
+        cancel: () => {
+          if (item.cancelled) return;
+          item.cancelled = true;
+          reject(new NativeStockfishCancelledError());
+        },
+        run: async () => {
+          if (item.cancelled) return;
+          try {
+            await this.ensureReady(binPath);
+            if (item.cancelled) {
+              reject(new NativeStockfishCancelledError());
+              return;
+            }
+
+            if (this.appliedThreads !== this.threads) {
+              this.sendCommand(`setoption name Threads value ${this.threads}`);
+              this.appliedThreads = this.threads;
+            }
+            if (this.appliedHashMb !== this.hashMb) {
+              this.sendCommand(`setoption name Hash value ${this.hashMb}`);
+              this.appliedHashMb = this.hashMb;
+            }
+
+            const effectiveSession = sessionId || '__single__';
+            if (this.lastSessionId !== effectiveSession) {
+              this.sendCommand('ucinewgame');
+              this.lastSessionId = effectiveSession;
+              const isOk = await this.waitReady(5000);
+              if (!isOk) {
+                await this.ensureReady(binPath);
+              }
+              if (item.cancelled) {
+                reject(new NativeStockfishCancelledError());
+                return;
+              }
+            }
+
+            if (this.currentMultiPv !== safeMultiPv) {
+              this.sendCommand(`setoption name MultiPV value ${safeMultiPv}`);
+              this.currentMultiPv = safeMultiPv;
+            }
+
+            const searchTimeoutMs = Math.max(20000, safeDepth * 2500);
+
+            const result = await new Promise<NativeEngineLine[]>((res, rej) => {
+              this.currentLines.clear();
+              const timeoutId = setTimeout(() => {
+                if (this.activeSearch && this.activeSearch.id === requestId) {
+                  const partial = Array.from(this.currentLines.values()).sort(
+                    (a, b) => a.multipv - b.multipv
+                  );
+                  this.sendCommand('stop');
+                  this.cleanupProcess();
+                  if (partial.length > 0 && !item.cancelled) {
+                    res(partial);
+                  } else {
+                    rej(new Error(`Таймаут оценки Stockfish на глубине ${safeDepth}`));
+                  }
+                }
+              }, searchTimeoutMs);
+
+              this.activeSearch = {
+                id: requestId,
+                sessionId,
+                fen: safeFen,
+                depth: safeDepth,
+                multiPv: safeMultiPv,
+                maxNodes: safeMaxNodes,
+                cancelled: false,
+                timeoutId,
+                resolve: res,
+                reject: rej,
+              };
+              this.sendCommand(`position fen ${safeFen}`);
+              if (safeMaxNodes > 0) {
+                this.sendCommand(`go depth ${safeDepth} nodes ${safeMaxNodes}`);
+              } else {
+                this.sendCommand(`go depth ${safeDepth}`);
+              }
+            });
+            resolve(result);
+          } catch (err) {
+            reject(err);
+          }
+        },
+      };
+
+      this.queue.push(item);
+      this.drainQueue();
+    });
+  }
+}
+
+/**
+ * Multi-worker Stockfish process pool.
+ * Keeps 3-4 persistent Stockfish processes (Threads=2 each, Hash=256MB) with game-level session affinity.
+ */
+class NativeStockfishPoolService {
+  private workers: NativeStockfishWorker[] = [];
+  private sessionWorkerMap = new Map<string, number>();
+  private nextId = 1;
+
+  private maxThreads = Math.max(1, os.cpus().length || 4);
+  private maxPoolSize = 6;
+
+  // Leave 1-2 CPU cores free for OS/UI, default Threads=2 per worker
+  private threads: number;
+  private poolSize: number;
+  private hashMb: number;
+
+  constructor() {
+    const reservedCores = this.maxThreads >= 8 ? 2 : 1;
+    const usableCores = Math.max(1, this.maxThreads - reservedCores);
+    const defaultThreads =
+      Number(process.env['STOCKFISH_THREADS']) || (usableCores >= 4 ? 2 : 1);
+    this.threads = this.clampThreads(defaultThreads);
+
+    const autoPool = Math.max(
+      1,
+      Math.min(4, Math.floor(usableCores / Math.max(1, this.threads)))
+    );
+    this.poolSize = this.clampPoolSize(
+      Number(process.env['STOCKFISH_POOL_SIZE']) || autoPool
+    );
+    this.hashMb = this.clampHash(Number(process.env['STOCKFISH_HASH']) || 256);
+
+    this.syncPoolSize();
+  }
+
+  private clampThreads(value: number): number {
+    if (!Number.isFinite(value)) return 2;
+    return Math.max(1, Math.min(this.maxThreads, Math.round(value)));
+  }
+
+  private clampPoolSize(value: number): number {
+    if (!Number.isFinite(value)) return 1;
+    return Math.max(1, Math.min(this.maxPoolSize, Math.round(value)));
+  }
+
+  private clampHash(value: number): number {
+    if (!Number.isFinite(value)) return 256;
+    return Math.max(16, Math.min(2048, Math.round(value)));
+  }
+
+  private syncPoolSize(): void {
+    while (this.workers.length < this.poolSize) {
+      this.workers.push(new NativeStockfishWorker(this.threads, this.hashMb));
+    }
+    while (this.workers.length > this.poolSize) {
+      const removedIdx = this.workers.length - 1;
+      const w = this.workers.pop();
+      w?.cancelAll();
+      w?.cleanupProcess();
+      // Remove any stale session mappings pointing to removed worker
+      for (const [sid, wIdx] of this.sessionWorkerMap.entries()) {
+        if (wIdx === removedIdx) {
+          this.sessionWorkerMap.delete(sid);
+        }
+      }
+    }
+  }
+
+  private pickWorkerForSession(sessionId?: string): NativeStockfishWorker {
+    this.syncPoolSize();
+    if (sessionId) {
+      const boundIdx = this.sessionWorkerMap.get(sessionId);
+      if (boundIdx !== undefined && boundIdx < this.workers.length) {
+        return this.workers[boundIdx];
+      }
+    }
+
+    // Choose least loaded worker (preferring one not bound to another active session)
+    const boundIndices = new Set(this.sessionWorkerMap.values());
+    let bestIdx = 0;
+    let bestScore = Infinity;
+
+    for (let i = 0; i < this.workers.length; i++) {
+      const load = this.workers[i].getLoad();
+      const boundPenalty = boundIndices.has(i) ? 100 : 0;
+      const score = load + boundPenalty;
+      if (score < bestScore) {
+        bestScore = score;
+        bestIdx = i;
+      }
+    }
+
+    if (sessionId) {
+      this.sessionWorkerMap.set(sessionId, bestIdx);
+    }
+    return this.workers[bestIdx];
+  }
+
+  async getStatus(): Promise<NativeEngineStatus> {
+    const binPath = resolveNativeBinaryPath();
+    if (!binPath) {
+      return {
+        available: false,
+        engineName: null,
+        binaryPathConfigured: false,
+        threads: this.threads,
+        maxThreads: this.maxThreads,
+        hashMb: this.hashMb,
+        poolSize: this.poolSize,
+        maxPoolSize: this.maxPoolSize,
+      };
+    }
+
+    try {
+      this.syncPoolSize();
+      await this.workers[0].ensureReady(binPath);
+      return {
+        available: true,
+        engineName: this.workers[0].engineName || path.basename(binPath),
+        binaryPathConfigured: true,
+        threads: this.threads,
+        maxThreads: this.maxThreads,
+        hashMb: this.hashMb,
+        poolSize: this.poolSize,
+        maxPoolSize: this.maxPoolSize,
+      };
+    } catch {
+      return {
+        available: false,
+        engineName: null,
+        binaryPathConfigured: true,
+        threads: this.threads,
+        maxThreads: this.maxThreads,
+        hashMb: this.hashMb,
+        poolSize: this.poolSize,
+        maxPoolSize: this.maxPoolSize,
+      };
+    }
+  }
+
+  async setConfig(
+    threads?: number,
+    hashMb?: number,
+    poolSize?: number
+  ): Promise<NativeEngineStatus> {
+    if (typeof threads === 'number') {
+      this.threads = this.clampThreads(threads);
+    }
+    if (typeof hashMb === 'number') {
+      this.hashMb = this.clampHash(hashMb);
+    }
+    if (typeof poolSize === 'number') {
+      this.poolSize = this.clampPoolSize(poolSize);
+    }
+    this.syncPoolSize();
+    for (const w of this.workers) {
+      w.updateConfig(this.threads, this.hashMb);
+    }
+    return this.getStatus();
+  }
+
+  releaseSession(sessionId: string): void {
+    this.sessionWorkerMap.delete(sessionId);
+  }
+
+  cancelSession(sessionId: string): void {
+    const idx = this.sessionWorkerMap.get(sessionId);
+    if (idx !== undefined && this.workers[idx]) {
+      this.workers[idx].cancelSession(sessionId);
+    }
+    this.sessionWorkerMap.delete(sessionId);
+  }
+
+  cancelAll(): void {
+    for (const w of this.workers) {
+      w.cancelAll();
+    }
+    this.sessionWorkerMap.clear();
+  }
+
+  cancelRequest(requestId: number): void {
+    for (const w of this.workers) {
+      if (w.cancelRequest(requestId)) break;
     }
   }
 
   evaluatePosition(
     fen: string,
     depth: number,
-    multiPv: number
+    multiPv: number,
+    maxNodes = 200000,
+    sessionId?: string
   ): { requestId: number; promise: Promise<NativeEngineLine[]> } {
     // Strictly validate FEN via chess.js so untrusted input cannot inject UCI lines
     const chess = new Chess(fen);
     const safeFen = chess.fen();
     const safeDepth = Math.max(1, Math.min(30, Math.round(depth)));
     const safeMultiPv = Math.max(1, Math.min(12, Math.round(multiPv)));
+    const safeMaxNodes = Math.max(0, Math.min(5000000, Math.round(maxNodes)));
 
     if (chess.isCheckmate()) {
       const loser = chess.turn();
@@ -452,68 +784,36 @@ class NativeStockfishService {
       };
     }
 
-    const requestId = this.nextId++;
-    const promise = new Promise<NativeEngineLine[]>((resolve, reject) => {
-      const item: QueuedItem = {
-        id: requestId,
-        cancelled: false,
-        cancel: () => {
-          if (item.cancelled) return;
-          item.cancelled = true;
-          reject(new NativeStockfishCancelledError());
-        },
-        run: async () => {
-          if (item.cancelled) return;
-          try {
-            await this.ensureReady();
-            if (item.cancelled) {
-              reject(new NativeStockfishCancelledError());
-              return;
-            }
-            const result = await new Promise<NativeEngineLine[]>((res, rej) => {
-              if (this.appliedThreads !== this.threads) {
-                this.sendCommand(`setoption name Threads value ${this.threads}`);
-                this.appliedThreads = this.threads;
-              }
-              if (this.appliedHashMb !== this.hashMb) {
-                this.sendCommand(`setoption name Hash value ${this.hashMb}`);
-                this.appliedHashMb = this.hashMb;
-              }
-              if (this.currentMultiPv !== safeMultiPv) {
-                this.sendCommand(`setoption name MultiPV value ${safeMultiPv}`);
-                this.currentMultiPv = safeMultiPv;
-              }
-              this.currentLines.clear();
-              this.activeSearch = {
-                id: requestId,
-                fen: safeFen,
-                depth: safeDepth,
-                multiPv: safeMultiPv,
-                cancelled: false,
-                resolve: res,
-                reject: rej,
-              };
-              this.sendCommand(`position fen ${safeFen}`);
-              this.sendCommand(`go depth ${safeDepth}`);
-            });
-            resolve(result);
-          } catch (err) {
-            reject(err);
-          }
-        },
+    const binPath = resolveNativeBinaryPath();
+    if (!binPath) {
+      return {
+        requestId: 0,
+        promise: Promise.reject(new Error('Локальный Stockfish не найден')),
       };
+    }
 
-      this.queue.push(item);
-      this.drainQueue();
-    });
+    const requestId = this.nextId++;
+    const worker = this.pickWorkerForSession(sessionId);
+    const promise = worker.enqueueEvaluation(
+      binPath,
+      requestId,
+      safeFen,
+      safeDepth,
+      safeMultiPv,
+      safeMaxNodes,
+      sessionId
+    );
 
     return { requestId, promise };
   }
 
   shutdown(): void {
-    this.cancelAll();
-    this.cleanupProcess();
+    for (const w of this.workers) {
+      w.cancelAll();
+      w.cleanupProcess();
+    }
+    this.sessionWorkerMap.clear();
   }
 }
 
-export const nativeStockfish = new NativeStockfishService();
+export const nativeStockfish = new NativeStockfishPoolService();

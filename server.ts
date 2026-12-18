@@ -22,6 +22,7 @@ import {
   NativeStockfishCancelledError,
   nativeStockfish,
 } from './server/nativeStockfish.ts';
+import { serverBatchRunner } from './server/serverBatchRunner.ts';
 
 const LICHESS_AUTHORIZE_URL = 'https://lichess.org/oauth';
 const LICHESS_TOKEN_URL = 'https://lichess.org/api/token';
@@ -29,7 +30,7 @@ const LICHESS_ACCOUNT_URL = 'https://lichess.org/api/account';
 
 const app = express();
 app.set('trust proxy', 1);
-app.use(express.json());
+app.use(express.json({ limit: '15mb' }));
 app.use(cookieParser());
 
 const USE_HTTPS_COOKIES = isHttpsAppUrl();
@@ -229,6 +230,8 @@ app.get('/api/engine/status', async (_req, res) => {
       threads: 1,
       maxThreads: 1,
       hashMb: 256,
+      poolSize: 1,
+      maxPoolSize: 6,
     });
   }
 });
@@ -238,7 +241,11 @@ app.post('/api/engine/config', async (req, res) => {
     res.status(403).json({ error: 'Forbidden origin' });
     return;
   }
-  const body = (req.body || {}) as { threads?: unknown; hashMb?: unknown };
+  const body = (req.body || {}) as {
+    threads?: unknown;
+    hashMb?: unknown;
+    poolSize?: unknown;
+  };
   const threads =
     typeof body.threads === 'number' && Number.isFinite(body.threads)
       ? body.threads
@@ -247,9 +254,13 @@ app.post('/api/engine/config', async (req, res) => {
     typeof body.hashMb === 'number' && Number.isFinite(body.hashMb)
       ? body.hashMb
       : undefined;
+  const poolSize =
+    typeof body.poolSize === 'number' && Number.isFinite(body.poolSize)
+      ? body.poolSize
+      : undefined;
 
   try {
-    const status = await nativeStockfish.setConfig(threads, hashMb);
+    const status = await nativeStockfish.setConfig(threads, hashMb, poolSize);
     res.json(status);
   } catch (err) {
     res.status(500).json({
@@ -268,6 +279,8 @@ app.post('/api/engine/evaluate', async (req, res) => {
     fen?: unknown;
     depth?: unknown;
     multiPv?: unknown;
+    maxNodes?: unknown;
+    sessionId?: unknown;
   };
 
   if (typeof body.fen !== 'string' || body.fen.length === 0 || body.fen.length > 200) {
@@ -278,10 +291,24 @@ app.post('/api/engine/evaluate', async (req, res) => {
   const depth =
     typeof body.depth === 'number' && Number.isFinite(body.depth) ? body.depth : 14;
   const multiPv =
-    typeof body.multiPv === 'number' && Number.isFinite(body.multiPv) ? body.multiPv : 4;
+    typeof body.multiPv === 'number' && Number.isFinite(body.multiPv) ? body.multiPv : 3;
+  const maxNodes =
+    typeof body.maxNodes === 'number' && Number.isFinite(body.maxNodes)
+      ? body.maxNodes
+      : 200000;
+  const sessionId =
+    typeof body.sessionId === 'string' && body.sessionId.length > 0
+      ? body.sessionId.slice(0, 120)
+      : undefined;
 
   try {
-    const { requestId, promise } = nativeStockfish.evaluatePosition(body.fen, depth, multiPv);
+    const { requestId, promise } = nativeStockfish.evaluatePosition(
+      body.fen,
+      depth,
+      multiPv,
+      maxNodes,
+      sessionId
+    );
     if (requestId > 0) {
       res.on('close', () => {
         if (!res.writableEnded) {
@@ -317,6 +344,92 @@ app.post('/api/engine/cancel', (req, res) => {
   res.json({ ok: true });
 });
 
+// 7. Server-side parallel batch runner (prevents Chrome background tab throttling)
+app.post('/api/batch/start', async (req, res) => {
+  if (!isAllowedRequestOrigin(req.headers.origin, req.headers.host)) {
+    res.status(403).json({ error: 'Forbidden origin' });
+    return;
+  }
+  const body = (req.body || {}) as { items?: unknown };
+  if (!Array.isArray(body.items)) {
+    res.status(400).json({ error: 'Expected items array' });
+    return;
+  }
+  try {
+    const result = await serverBatchRunner.enqueue(body.items);
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Ошибка запуска серверной очереди',
+    });
+  }
+});
+
+app.get('/api/batch/status', (_req, res) => {
+  res.json(serverBatchRunner.getStatus());
+});
+
+app.post('/api/batch/pause', (req, res) => {
+  if (!isAllowedRequestOrigin(req.headers.origin, req.headers.host)) {
+    res.status(403).json({ error: 'Forbidden origin' });
+    return;
+  }
+  serverBatchRunner.pause();
+  res.json({ ok: true });
+});
+
+app.post('/api/batch/resume', (req, res) => {
+  if (!isAllowedRequestOrigin(req.headers.origin, req.headers.host)) {
+    res.status(403).json({ error: 'Forbidden origin' });
+    return;
+  }
+  serverBatchRunner.resume();
+  res.json({ ok: true });
+});
+
+app.post('/api/batch/remove', (req, res) => {
+  if (!isAllowedRequestOrigin(req.headers.origin, req.headers.host)) {
+    res.status(403).json({ error: 'Forbidden origin' });
+    return;
+  }
+  const body = (req.body || {}) as { id?: unknown };
+  if (typeof body.id === 'string') {
+    serverBatchRunner.remove(body.id);
+  }
+  res.json({ ok: true });
+});
+
+app.post('/api/batch/clear-finished', (req, res) => {
+  if (!isAllowedRequestOrigin(req.headers.origin, req.headers.host)) {
+    res.status(403).json({ error: 'Forbidden origin' });
+    return;
+  }
+  serverBatchRunner.clearFinished();
+  res.json({ ok: true });
+});
+
+app.post('/api/batch/cancel', (req, res) => {
+  if (!isAllowedRequestOrigin(req.headers.origin, req.headers.host)) {
+    res.status(403).json({ error: 'Forbidden origin' });
+    return;
+  }
+  serverBatchRunner.cancelAll();
+  res.json({ ok: true });
+});
+
+app.post('/api/batch/ack', (req, res) => {
+  if (!isAllowedRequestOrigin(req.headers.origin, req.headers.host)) {
+    res.status(403).json({ error: 'Forbidden origin' });
+    return;
+  }
+  const body = (req.body || {}) as { itemIds?: unknown };
+  const itemIds = Array.isArray(body.itemIds)
+    ? body.itemIds.filter((id): id is string => typeof id === 'string')
+    : [];
+  serverBatchRunner.ackSynced(itemIds);
+  res.json({ ok: true });
+});
+
 async function startServer() {
   const port = Number(process.env['PORT'] || 3000);
   if (process.env['NODE_ENV'] !== 'production') {
@@ -340,6 +453,7 @@ async function startServer() {
   });
 
   const handleShutdown = () => {
+    serverBatchRunner.cancelAll();
     nativeStockfish.shutdown();
     server.close(() => process.exit(0));
   };
