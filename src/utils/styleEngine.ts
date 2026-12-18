@@ -6,6 +6,8 @@ import {
   PlayerStyleProfile,
   ProfileGameContribution,
   ProfileLegacyAggregate,
+  ProfilePlayMode,
+  SavedGameRecord,
   TraitKey,
   TraitMetric,
 } from '../types/chess';
@@ -19,6 +21,8 @@ import {
   moveAccuracyFromWinLoss,
   ORDERED_MOVE_CLASSES,
 } from './classifications';
+
+export const CURRENT_PROFILE_FORMULA_VERSION = 2;
 
 export interface TraitMetaDef {
   label: string;
@@ -485,18 +489,18 @@ export function buildPlayerStyleProfile(
   color: 'w' | 'b',
   id?: string,
   pgnElo?: number,
-  opponentPgnElo?: number
+  _opponentPgnElo?: number
 ): PlayerStyleProfile {
   const playerMoves = moves.filter((m) => m.color === color);
   const { rawAccuracy, calibratedAccuracy, purePrecisionAccuracy, opponentAccuracyAvg } =
-    computeCalibratedAccuracies(moves, color, opponentPgnElo);
+    computeCalibratedAccuracies(moves, color);
   const phaseAccuracies = computePhaseAccuracies(moves, color);
-  const estimatedElo = estimatePerformanceElo(moves, color, calibratedAccuracy, pgnElo);
-  const literalElo = estimateLiteralPerformanceElo(moves, color, purePrecisionAccuracy);
-  const referenceElo =
-    pgnElo && Number.isFinite(pgnElo) && pgnElo >= 300
-      ? Math.round((pgnElo * 0.65 + estimatedElo * 0.35) / 10) * 10
-      : estimatedElo;
+  const estimatedElo = estimatePerformanceElo(moves, color, calibratedAccuracy);
+  const literalElo = Math.max(
+    estimatedElo,
+    estimateLiteralPerformanceElo(moves, color, purePrecisionAccuracy)
+  );
+  const referenceElo = estimatedElo;
   const norms = getEloExpectedNorms(referenceElo);
   const { openingEndPly, endgameStartPly } = detectGamePhaseBoundaries(moves);
 
@@ -960,6 +964,7 @@ export function buildPlayerStyleProfile(
     titleSubtitle: subtitle,
     traits,
     moveCounts,
+    formulaVersion: CURRENT_PROFILE_FORMULA_VERSION,
   };
 }
 
@@ -993,7 +998,7 @@ export function normalizeStyleProfile(profile: PlayerStyleProfile): PlayerStyleP
     normalizedCounts[cls] = profile.moveCounts?.[cls] ?? 0;
   }
 
-  const refElo = profile.pgnElo ?? estimatedElo;
+  const refElo = estimatedElo;
   const fallbackLiteralElo =
     Math.round(
       Math.max(
@@ -1094,6 +1099,7 @@ export function buildContributionFromProfile(
     opponentAccuracyAvg: profile.opponentAccuracyAvg,
     estimatedElo: profile.estimatedElo,
     literalElo: profile.literalElo ?? profile.estimatedElo,
+    formulaVersion: profile.formulaVersion,
     phaseAccuracies: profile.phaseAccuracies,
     traits: profile.traits,
     moveCounts: profile.moveCounts,
@@ -1101,7 +1107,13 @@ export function buildContributionFromProfile(
 }
 
 export function rebuildProfileFromContributions(
-  base: { id: string; playerName: string; pgnElo?: number },
+  base: {
+    id: string;
+    playerName: string;
+    pgnElo?: number;
+    formulaVersion?: number;
+    conflictDismissed?: boolean;
+  },
   contributions: ProfileGameContribution[],
   legacyAggregate?: ProfileLegacyAggregate
 ): PlayerStyleProfile {
@@ -1238,10 +1250,19 @@ export function rebuildProfileFromContributions(
   const { title, subtitle } = assignStyleTitle(mergedTraits, calibratedAccuracy, estimatedElo);
   const styleAccuracyOffset = computeStyleAccuracyOffset(mergedTraits);
   const humanityScore = computeHumanityScore(
-    latestPgnElo ?? estimatedElo,
+    estimatedElo,
     mergedTraits.calculationConsistency?.value,
     mergedTraits.blunderComplexity?.value
   );
+
+  const allContribsV2 =
+    (!legacyAggregate || legacyAggregate.gamesCount === 0) &&
+    contributions.length > 0 &&
+    contributions.every((c) => (c.formulaVersion ?? 1) >= CURRENT_PROFILE_FORMULA_VERSION);
+
+  const resolvedFormulaVersion =
+    base.formulaVersion ??
+    (allContribsV2 ? CURRENT_PROFILE_FORMULA_VERSION : 1);
 
   return {
     id: base.id,
@@ -1263,6 +1284,8 @@ export function rebuildProfileFromContributions(
     moveCounts: mergedCounts,
     gameContributions: contributions,
     legacyAggregate: legacyAggregate && legacyAggregate.gamesCount > 0 ? legacyAggregate : undefined,
+    formulaVersion: resolvedFormulaVersion,
+    conflictDismissed: base.conflictDismissed,
   };
 }
 
@@ -1382,3 +1405,858 @@ export function mergeStyleProfiles(
     }
   );
 }
+
+/**
+ * Returns true ONLY when a profile was built under an older formula (e.g. PGN-anchored)
+ * and the user has not dismissed the conflict banner.
+ */
+export function hasProfileFormulaConflict(profile: PlayerStyleProfile): boolean {
+  if (profile.conflictDismissed) return false;
+  return (profile.formulaVersion ?? 1) < CURRENT_PROFILE_FORMULA_VERSION;
+}
+
+export function dismissProfileConflict(profile: PlayerStyleProfile): PlayerStyleProfile {
+  return {
+    ...profile,
+    conflictDismissed: true,
+  };
+}
+
+function recalibrateContributionWithoutPgn(
+  c: ProfileGameContribution
+): ProfileGameContribution {
+  const newEstimated = Math.round(
+    Math.max(400, Math.min(2850, baselineEloFromAccuracy(c.calibratedAccuracy))) / 10
+  ) * 10;
+  const newLiteral = Math.max(
+    newEstimated,
+    c.literalElo ??
+      Math.round(
+        Math.max(400, Math.min(2850, baselineEloFromAccuracy(c.rawAccuracy || c.calibratedAccuracy))) / 10
+      ) * 10
+  );
+  return {
+    ...c,
+    estimatedElo: newEstimated,
+    literalElo: newLiteral,
+    formulaVersion: CURRENT_PROFILE_FORMULA_VERSION,
+  };
+}
+
+/**
+ * Fast client-side recalculation of a legacy profile using existing evaluatedMoves in History,
+ * removing PGN Elo bias without re-running Stockfish.
+ */
+export function recalculateProfileFromHistory(
+  profileRaw: PlayerStyleProfile,
+  savedGames: SavedGameRecord[]
+): {
+  profile: PlayerStyleProfile;
+  matchedGames: number;
+  fallbackGames: number;
+} {
+  const profile = normalizeStyleProfile(profileRaw);
+  const contributions = profile.gameContributions || [];
+
+  let matchedGames = 0;
+  let fallbackGames = 0;
+
+  const findSavedGameForContribution = (
+    c: ProfileGameContribution
+  ): SavedGameRecord | undefined => {
+    if (c.sourceGameId) {
+      const exact = savedGames.find(
+        (g) => g.id === c.sourceGameId && g.evaluatedMoves && g.evaluatedMoves.length > 0
+      );
+      if (exact) return exact;
+    }
+    const cleanTitle = c.gameTitle.trim().toLowerCase();
+    const cleanPlayer = profile.playerName.trim().toLowerCase();
+    return savedGames.find((g) => {
+      if (!g.evaluatedMoves || g.evaluatedMoves.length === 0) return false;
+      const sideName = (c.color === 'w' ? g.whiteName : g.blackName).trim().toLowerCase();
+      if (g.title.trim().toLowerCase() === cleanTitle && sideName.includes(cleanPlayer)) {
+        return true;
+      }
+      return false;
+    });
+  };
+
+  if (contributions.length > 0) {
+    const updatedContribs: ProfileGameContribution[] = contributions.map((c) => {
+      const matched = findSavedGameForContribution(c);
+      if (matched) {
+        matchedGames++;
+        const fresh = buildPlayerStyleProfile(
+          profile.playerName,
+          matched.evaluatedMoves,
+          c.color,
+          undefined,
+          c.pgnElo ?? (c.color === 'w' ? matched.whiteElo : matched.blackElo)
+        );
+        return {
+          ...c,
+          sourceGameId: matched.id,
+          rawAccuracy: fresh.rawAccuracy,
+          calibratedAccuracy: fresh.calibratedAccuracy,
+          opponentAccuracyAvg: fresh.opponentAccuracyAvg,
+          estimatedElo: fresh.estimatedElo,
+          literalElo: fresh.literalElo ?? fresh.estimatedElo,
+          formulaVersion: CURRENT_PROFILE_FORMULA_VERSION,
+          phaseAccuracies: fresh.phaseAccuracies,
+          traits: fresh.traits,
+          moveCounts: fresh.moveCounts,
+        };
+      }
+      fallbackGames++;
+      return recalibrateContributionWithoutPgn(c);
+    });
+
+    const updatedLegacy = profile.legacyAggregate
+      ? (() => {
+          const est = Math.round(
+            Math.max(400, Math.min(2850, baselineEloFromAccuracy(profile.legacyAggregate.calibratedAccuracy))) / 10
+          ) * 10;
+          const lit = Math.max(
+            est,
+            profile.legacyAggregate.literalElo ?? est
+          );
+          return {
+            ...profile.legacyAggregate,
+            estimatedElo: est,
+            literalElo: lit,
+          };
+        })()
+      : undefined;
+
+    const rebuilt = rebuildProfileFromContributions(
+      {
+        id: profile.id,
+        playerName: profile.playerName,
+        pgnElo: profile.pgnElo,
+        formulaVersion: CURRENT_PROFILE_FORMULA_VERSION,
+        conflictDismissed: false,
+      },
+      updatedContribs,
+      updatedLegacy
+    );
+    return { profile: rebuilt, matchedGames, fallbackGames };
+  }
+
+  // Fallback for legacy profiles with no individual contributions list
+  const pNameLower = profile.playerName.trim().toLowerCase();
+  const singleMatch = savedGames.find(
+    (g) =>
+      g.evaluatedMoves &&
+      g.evaluatedMoves.length > 0 &&
+      (g.whiteName.trim().toLowerCase() === pNameLower ||
+        g.blackName.trim().toLowerCase() === pNameLower)
+  );
+  if (profile.gamesCount === 1 && singleMatch) {
+    matchedGames++;
+    const color: 'w' | 'b' =
+      singleMatch.blackName.trim().toLowerCase() === pNameLower ? 'b' : 'w';
+    const fresh = buildPlayerStyleProfile(
+      profile.playerName,
+      singleMatch.evaluatedMoves,
+      color,
+      profile.id,
+      color === 'w' ? singleMatch.whiteElo : singleMatch.blackElo
+    );
+    const contrib = buildContributionFromProfile(fresh, {
+      sourceGameId: singleMatch.id,
+      gameTitle: singleMatch.title,
+      opponentName: color === 'w' ? singleMatch.blackName : singleMatch.whiteName,
+      color,
+    });
+    const rebuilt = rebuildProfileFromContributions(
+      {
+        id: profile.id,
+        playerName: profile.playerName,
+        pgnElo: profile.pgnElo,
+        formulaVersion: CURRENT_PROFILE_FORMULA_VERSION,
+        conflictDismissed: false,
+      },
+      [contrib]
+    );
+    return { profile: rebuilt, matchedGames, fallbackGames };
+  }
+
+  fallbackGames = profile.gamesCount || 1;
+  const est = Math.round(
+    Math.max(400, Math.min(2850, baselineEloFromAccuracy(profile.calibratedAccuracy))) / 10
+  ) * 10;
+  const lit = Math.max(est, profile.literalElo ?? est);
+  const { title, subtitle } = assignStyleTitle(profile.traits, profile.calibratedAccuracy, est);
+  return {
+    profile: {
+      ...profile,
+      estimatedElo: est,
+      literalElo: lit,
+      humanityScore: computeHumanityScore(
+        est,
+        profile.traits.calculationConsistency?.value,
+        profile.traits.blunderComplexity?.value
+      ),
+      title,
+      titleSubtitle: subtitle,
+      formulaVersion: CURRENT_PROFILE_FORMULA_VERSION,
+      conflictDismissed: false,
+      updatedAt: Date.now(),
+    },
+    matchedGames,
+    fallbackGames,
+  };
+}
+
+export interface StyleClusterVariant {
+  id: string;
+  label: string;
+  profile: PlayerStyleProfile;
+  contributions: ProfileGameContribution[];
+  bridgeContributionIds: string[];
+  divergentTraits: Array<{
+    key: TraitKey;
+    label: string;
+    value: number;
+    otherAvg: number;
+    diff: number;
+  }>;
+}
+
+export interface ProfileModeAnalysis {
+  totalGames: number;
+  baseProfile: PlayerStyleProfile;
+  medianElo: number;
+  primeThresholdElo: number;
+  tiltThresholdElo: number;
+  primeContributions: ProfileGameContribution[];
+  middleContributions: ProfileGameContribution[];
+  tiltContributions: ProfileGameContribution[];
+  primeVariants: StyleClusterVariant[];
+  tiltVariants: StyleClusterVariant[];
+}
+
+/**
+ * Core style traits used to detect genuine playstyle teams ("команды") inside Prime or Tilt.
+ * Situational traits like `earlyCastling` (1 vs 99) are excluded so noisy castling timing never splits teams.
+ */
+const STYLE_CLUSTERING_CORE_TRAITS: TraitKey[] = ALL_TRAIT_KEYS.filter(
+  (k) => k !== 'earlyCastling'
+);
+
+const CARDINAL_TRAIT_DIFF = 32;
+const MIN_CARDINAL_TRAITS_TO_SPLIT = 3;
+
+function compareTraitProfiles(
+  traitsA: Record<TraitKey, TraitMetric>,
+  traitsB: Record<TraitKey, TraitMetric>
+): {
+  rms: number;
+  sharedCount: number;
+  cardinalCount: number;
+  cardinalKeys: TraitKey[];
+} {
+  let sqSum = 0;
+  let sharedCount = 0;
+  const cardinalKeys: TraitKey[] = [];
+
+  if (!traitsA || !traitsB) {
+    return { rms: 0, sharedCount: 0, cardinalCount: 0, cardinalKeys: [] };
+  }
+
+  for (const k of STYLE_CLUSTERING_CORE_TRAITS) {
+    const va = traitsA[k]?.value;
+    const vb = traitsB[k]?.value;
+    if (va === null || va === undefined || vb === null || vb === undefined) continue;
+    const d = Math.abs(va - vb);
+    sqSum += d * d;
+    sharedCount++;
+    if (d >= CARDINAL_TRAIT_DIFF) {
+      cardinalKeys.push(k);
+    }
+  }
+
+  return {
+    rms: sharedCount > 0 ? Math.sqrt(sqSum / sharedCount) : 0,
+    sharedCount,
+    cardinalCount: cardinalKeys.length,
+    cardinalKeys,
+  };
+}
+
+function buildCentroidTraits(
+  items: ProfileGameContribution[]
+): Record<TraitKey, TraitMetric> {
+  const out = {} as Record<TraitKey, TraitMetric>;
+  for (const k of ALL_TRAIT_KEYS) {
+    const def = TRAIT_DEFINITIONS[k];
+    let wSum = 0;
+    let vSum = 0;
+    let totalSamples = 0;
+    for (const c of items) {
+      const m = c.traits?.[k];
+      if (!m) continue;
+      totalSamples += m.samples;
+      if (m.value !== null && m.value !== undefined) {
+        const w = Math.max(1, m.samples);
+        vSum += m.value * w;
+        wSum += w;
+      }
+    }
+    out[k] = {
+      key: k,
+      label: def.label,
+      description: def.description,
+      value: wSum > 0 ? Math.round(vSum / wSum) : null,
+      samples: totalSamples,
+      minSamples: def.minSamples,
+      botEffectHint: def.botEffectHint,
+    };
+  }
+  return out;
+}
+
+/**
+ * Relative strength partitioning into Tilt / Middle / Prime by comparing each game's Elo
+ * against the player's own game distribution (no fixed %).
+ */
+export function partitionRelativeStrengthTiers(
+  contributions: ProfileGameContribution[]
+): {
+  medianElo: number;
+  primeThresholdElo: number;
+  tiltThresholdElo: number;
+  prime: ProfileGameContribution[];
+  middle: ProfileGameContribution[];
+  tilt: ProfileGameContribution[];
+} {
+  const n = contributions.length;
+  if (n === 0) {
+    return {
+      medianElo: 1200,
+      primeThresholdElo: 1200,
+      tiltThresholdElo: 1200,
+      prime: [],
+      middle: [],
+      tilt: [],
+    };
+  }
+
+  const sorted = [...contributions].sort(
+    (a, b) => a.estimatedElo - b.estimatedElo || a.calibratedAccuracy - b.calibratedAccuracy
+  );
+  const elos = sorted.map((c) => c.estimatedElo);
+
+  if (n === 1) {
+    return {
+      medianElo: elos[0],
+      primeThresholdElo: elos[0] + 100,
+      tiltThresholdElo: elos[0] - 100,
+      prime: [],
+      middle: sorted,
+      tilt: [],
+    };
+  }
+
+  if (n === 2) {
+    const median = Math.round((elos[0] + elos[1]) / 2);
+    if (elos[1] - elos[0] >= 120) {
+      return {
+        medianElo: median,
+        primeThresholdElo: elos[1],
+        tiltThresholdElo: elos[0],
+        prime: [sorted[1]],
+        middle: [],
+        tilt: [sorted[0]],
+      };
+    }
+    return {
+      medianElo: median,
+      primeThresholdElo: median + 100,
+      tiltThresholdElo: median - 100,
+      prime: [],
+      middle: sorted,
+      tilt: [],
+    };
+  }
+
+  const median =
+    n % 2 === 1
+      ? elos[(n - 1) / 2]
+      : (elos[n / 2 - 1] + elos[n / 2]) / 2;
+
+  const devs = elos.map((e) => Math.abs(e - median)).sort((a, b) => a - b);
+  const mad =
+    devs.length % 2 === 1
+      ? devs[(devs.length - 1) / 2]
+      : (devs[devs.length / 2 - 1] + devs[devs.length / 2]) / 2;
+
+  const mean = elos.reduce((s, e) => s + e, 0) / n;
+  const variance = elos.reduce((s, e) => s + (e - mean) * (e - mean), 0) / n;
+  const stdDev = Math.sqrt(variance);
+
+  // Relative neutral band around median
+  const band = Math.max(80, Math.min(200, mad > 0 ? mad * 0.36 : stdDev * 0.45));
+  let upperCut = median + band;
+  let lowerCut = median - band;
+
+  // Snap to nearby natural rating gaps so tight peers aren't split arbitrarily
+  let bestUpperGapScore = 0;
+  let snappedUpper = upperCut;
+  let bestLowerGapScore = 0;
+  let snappedLower = lowerCut;
+
+  for (let i = 0; i < elos.length - 1; i++) {
+    const gap = elos[i + 1] - elos[i];
+    if (gap < 100) continue;
+    const mid = (elos[i] + elos[i + 1]) / 2;
+    if (
+      elos[i] >= median - 20 &&
+      elos[i + 1] > median + 70 &&
+      Math.abs(mid - upperCut) <= 180
+    ) {
+      const score = gap - Math.abs(mid - upperCut) * 0.35;
+      if (score > bestUpperGapScore) {
+        bestUpperGapScore = score;
+        snappedUpper = mid;
+      }
+    }
+    if (
+      elos[i] < median - 70 &&
+      elos[i + 1] <= median + 220 &&
+      Math.abs(mid - lowerCut) <= 240
+    ) {
+      const score = gap - Math.abs(mid - lowerCut) * 0.35;
+      if (score > bestLowerGapScore) {
+        bestLowerGapScore = score;
+        snappedLower = mid;
+      }
+    }
+  }
+  upperCut = snappedUpper;
+  lowerCut = snappedLower;
+
+  let prime = sorted.filter((c) => c.estimatedElo > upperCut);
+  let tilt = sorted.filter((c) => c.estimatedElo < lowerCut);
+
+  // If high/low standout tail exists beyond >=110 Elo from median but missed band slightly, catch tail cleanly.
+  // Also handle skewed distributions where median itself sits inside the top or bottom cluster.
+  if (prime.length === 0 && elos[n - 1] - median >= 110) {
+    const altUpper = median + Math.max(80, (elos[n - 1] - median) * 0.55);
+    prime = sorted.filter((c) => c.estimatedElo >= altUpper);
+    if (prime.length > 0) upperCut = prime[0].estimatedElo;
+  } else if (prime.length === 0 && elos[n - 1] - elos[0] >= 220) {
+    let bestSplitIdx = -1;
+    let bestGap = 0;
+    for (let i = 0; i < n - 1; i++) {
+      const gap = elos[i + 1] - elos[i];
+      if (gap >= 110 && elos[n - 1] - elos[i + 1] <= 260 && gap > bestGap) {
+        bestGap = gap;
+        bestSplitIdx = i;
+      }
+    }
+    if (bestSplitIdx >= 0) {
+      prime = sorted.slice(bestSplitIdx + 1);
+      upperCut = prime[0].estimatedElo;
+    }
+  }
+
+  if (tilt.length === 0 && median - elos[0] >= 110) {
+    const altLower = median - Math.max(80, (median - elos[0]) * 0.55);
+    tilt = sorted.filter((c) => c.estimatedElo <= altLower);
+    if (tilt.length > 0) lowerCut = tilt[tilt.length - 1].estimatedElo;
+  } else if (tilt.length === 0 && elos[n - 1] - elos[0] >= 220) {
+    const primeIdSet = new Set(prime.map((c) => c.contributionId));
+    let bestSplitIdx = -1;
+    let bestGap = 0;
+    for (let i = 0; i < n - 1; i++) {
+      const gap = elos[i + 1] - elos[i];
+      if (
+        gap >= 110 &&
+        elos[i] - elos[0] <= 260 &&
+        !primeIdSet.has(sorted[i].contributionId) &&
+        gap > bestGap
+      ) {
+        bestGap = gap;
+        bestSplitIdx = i;
+      }
+    }
+    if (bestSplitIdx >= 0) {
+      tilt = sorted.slice(0, bestSplitIdx + 1);
+      lowerCut = tilt[tilt.length - 1].estimatedElo;
+    }
+  }
+
+  const primeIds = new Set(prime.map((c) => c.contributionId));
+  const tiltIds = new Set(tilt.map((c) => c.contributionId));
+  const middle = sorted.filter(
+    (c) => !primeIds.has(c.contributionId) && !tiltIds.has(c.contributionId)
+  );
+
+  return {
+    medianElo: Math.round(median),
+    primeThresholdElo:
+      prime.length > 0
+        ? Math.min(...prime.map((c) => c.estimatedElo))
+        : Math.round(upperCut),
+    tiltThresholdElo:
+      tilt.length > 0
+        ? Math.max(...tilt.map((c) => c.estimatedElo))
+        : Math.round(lowerCut),
+    prime,
+    middle,
+    tilt,
+  };
+}
+
+/**
+ * Splits a subset (Prime or Tilt) into distinct playstyle teams ("команды") ONLY when
+ * >= 3-4 core style traits (ignoring `earlyCastling`) differ cardinally (>= 32 pts).
+ * Allows bridge games that closely resemble multiple teams to join both.
+ */
+export function clusterStyleVariants(
+  base: { id: string; playerName: string; pgnElo?: number },
+  subset: ProfileGameContribution[],
+  modePrefix: 'Прайм' | 'Тильт'
+): StyleClusterVariant[] {
+  if (subset.length === 0) return [];
+
+  const unifiedProfile = rebuildProfileFromContributions(
+    {
+      id: `${base.id}-${modePrefix}-unified`,
+      playerName: base.playerName,
+      pgnElo: base.pgnElo,
+      formulaVersion: CURRENT_PROFILE_FORMULA_VERSION,
+    },
+    subset
+  );
+
+  const makeUnified = (): StyleClusterVariant[] => [
+    {
+      id: 'unified',
+      label: `${modePrefix} (единый стиль)`,
+      profile: unifiedProfile,
+      contributions: subset,
+      bridgeContributionIds: [],
+      divergentTraits: [],
+    },
+  ];
+
+  if (subset.length < 2) {
+    return makeUnified();
+  }
+
+  // 1. Find most cardinally divergent seed pair (>= 3 core non-castling traits differing by >= 32)
+  let bestPair: [number, number] | null = null;
+  let bestPairScore = 0;
+
+  for (let i = 0; i < subset.length; i++) {
+    for (let j = i + 1; j < subset.length; j++) {
+      const cmp = compareTraitProfiles(subset[i].traits, subset[j].traits);
+      if (cmp.cardinalCount >= MIN_CARDINAL_TRAITS_TO_SPLIT) {
+        const score = cmp.cardinalCount * 1000 + cmp.rms;
+        if (score > bestPairScore) {
+          bestPairScore = score;
+          bestPair = [i, j];
+        }
+      }
+    }
+  }
+
+  if (!bestPair) {
+    return makeUnified();
+  }
+
+  const centroids: Array<Record<TraitKey, TraitMetric>> = [
+    subset[bestPair[0]].traits,
+    subset[bestPair[1]].traits,
+  ];
+
+  // Check for an optional 3rd genuinely distinct style team
+  let bestThirdIdx = -1;
+  let bestThirdScore = 0;
+  for (let k = 0; k < subset.length; k++) {
+    if (k === bestPair[0] || k === bestPair[1]) continue;
+    const c0 = compareTraitProfiles(subset[k].traits, centroids[0]);
+    const c1 = compareTraitProfiles(subset[k].traits, centroids[1]);
+    if (
+      c0.cardinalCount >= MIN_CARDINAL_TRAITS_TO_SPLIT &&
+      c1.cardinalCount >= MIN_CARDINAL_TRAITS_TO_SPLIT
+    ) {
+      const score = Math.min(c0.cardinalCount, c1.cardinalCount) * 1000 + Math.min(c0.rms, c1.rms);
+      if (score > bestThirdScore) {
+        bestThirdScore = score;
+        bestThirdIdx = k;
+      }
+    }
+  }
+  if (bestThirdIdx >= 0) {
+    centroids.push(subset[bestThirdIdx].traits);
+  }
+
+  // 2. Iterative k-means assignment over core traits
+  let groups: ProfileGameContribution[][] = centroids.map(() => []);
+  for (let iter = 0; iter < 4; iter++) {
+    groups = centroids.map(() => []);
+    for (const item of subset) {
+      let bestIdx = 0;
+      let bestDist = Infinity;
+      for (let g = 0; g < centroids.length; g++) {
+        const cmp = compareTraitProfiles(item.traits, centroids[g]);
+        const d = cmp.sharedCount > 0 ? cmp.rms : 50;
+        if (d < bestDist) {
+          bestDist = d;
+          bestIdx = g;
+        }
+      }
+      groups[bestIdx].push(item);
+    }
+    for (let g = 0; g < centroids.length; g++) {
+      if (groups[g].length > 0) {
+        centroids[g] = buildCentroidTraits(groups[g]);
+      }
+    }
+  }
+
+  const nonEmptyPairs = groups
+    .map((items, idx) => ({ items, centroid: centroids[idx] }))
+    .filter((entry) => entry.items.length > 0);
+
+  if (nonEmptyPairs.length < 2) {
+    return makeUnified();
+  }
+
+  // 3. Validate that resulting teams STILL differ cardinally (>= 3 core traits >= 30 pts)
+  const validatePair = compareTraitProfiles(
+    nonEmptyPairs[0].centroid,
+    nonEmptyPairs[1].centroid
+  );
+  // Slightly allow 29+ after centroid smoothing if seed split was strong, still rejecting <3 distinct traits
+  let finalPairs = nonEmptyPairs;
+  if (
+    validatePair.cardinalKeys.length < MIN_CARDINAL_TRAITS_TO_SPLIT &&
+    STYLE_CLUSTERING_CORE_TRAITS.filter((k) => {
+      const a = nonEmptyPairs[0].centroid[k]?.value;
+      const b = nonEmptyPairs[1].centroid[k]?.value;
+      return a !== null && a !== undefined && b !== null && b !== undefined && Math.abs(a - b) >= 28;
+    }).length < MIN_CARDINAL_TRAITS_TO_SPLIT
+  ) {
+    return makeUnified();
+  }
+
+  // If 3rd cluster converged into one of the first two, collapse back to 2 teams
+  if (finalPairs.length === 3) {
+    const d02 = compareTraitProfiles(finalPairs[0].centroid, finalPairs[2].centroid);
+    const d12 = compareTraitProfiles(finalPairs[1].centroid, finalPairs[2].centroid);
+    if (d02.cardinalCount < 2 || d12.cardinalCount < 2) {
+      const mergeInto = d02.rms <= d12.rms ? 0 : 1;
+      finalPairs[mergeInto].items = [...finalPairs[mergeInto].items, ...finalPairs[2].items];
+      finalPairs[mergeInto].centroid = buildCentroidTraits(finalPairs[mergeInto].items);
+      finalPairs = finalPairs.slice(0, 2);
+    }
+  }
+
+  // 4. Bridge membership: games almost equidistant & close (<= 22 rms, gap <= 5) to another team join both
+  const membership: ProfileGameContribution[][] = finalPairs.map((p) => [...p.items]);
+  const bridgeIdsByTeam: string[][] = finalPairs.map(() => []);
+
+  for (let t = 0; t < finalPairs.length; t++) {
+    for (const item of finalPairs[t].items) {
+      const distHome = compareTraitProfiles(item.traits, finalPairs[t].centroid).rms;
+      if (distHome > 22) continue;
+      for (let other = 0; other < finalPairs.length; other++) {
+        if (other === t) continue;
+        const cmpOther = compareTraitProfiles(item.traits, finalPairs[other].centroid);
+        if (
+          cmpOther.rms <= 22 &&
+          Math.abs(cmpOther.rms - distHome) <= 5 &&
+          cmpOther.cardinalCount <= 1
+        ) {
+          if (!membership[other].some((x) => x.contributionId === item.contributionId)) {
+            membership[other].push(item);
+            bridgeIdsByTeam[other].push(item.contributionId);
+          }
+        }
+      }
+    }
+  }
+
+  // 5. Assemble team profiles & divergent trait explanations
+  const rawTeamProfiles = membership.map((items, idx) =>
+    rebuildProfileFromContributions(
+      {
+        id: `${base.id}-${modePrefix}-team-${idx + 1}`,
+        playerName: base.playerName,
+        pgnElo: base.pgnElo,
+        formulaVersion: CURRENT_PROFILE_FORMULA_VERSION,
+      },
+      items
+    )
+  );
+
+  const variants: StyleClusterVariant[] = rawTeamProfiles.map((prof, idx) => {
+    const diffs: StyleClusterVariant['divergentTraits'] = [];
+    for (const k of STYLE_CLUSTERING_CORE_TRAITS) {
+      const vSelf = prof.traits[k]?.value;
+      if (vSelf === null || vSelf === undefined) continue;
+      const otherVals = rawTeamProfiles
+        .filter((_, oi) => oi !== idx)
+        .map((op) => op.traits[k]?.value)
+        .filter((v): v is number => v !== null && v !== undefined);
+      if (otherVals.length === 0) continue;
+      const otherAvg = Math.round(otherVals.reduce((s, v) => s + v, 0) / otherVals.length);
+      const diff = Math.abs(vSelf - otherAvg);
+      if (diff >= 24) {
+        diffs.push({
+          key: k,
+          label: TRAIT_DEFINITIONS[k].label,
+          value: vSelf,
+          otherAvg,
+          diff,
+        });
+      }
+    }
+    diffs.sort((a, b) => b.diff - a.diff);
+
+    return {
+      id: `team-${idx + 1}`,
+      label: `Команда ${idx + 1} · ${prof.title}`,
+      profile: prof,
+      contributions: membership[idx],
+      bridgeContributionIds: bridgeIdsByTeam[idx],
+      divergentTraits: diffs.slice(0, 5),
+    };
+  });
+
+  // Sort teams by calibratedAccuracy descending so strongest variant is clearly ordered
+  variants.sort(
+    (a, b) =>
+      b.profile.estimatedElo - a.profile.estimatedElo ||
+      b.profile.calibratedAccuracy - a.profile.calibratedAccuracy
+  );
+
+  return variants;
+}
+
+export function analyzeProfileModes(profileRaw: PlayerStyleProfile): ProfileModeAnalysis {
+  const profile = normalizeStyleProfile(profileRaw);
+  const contributions = profile.gameContributions || [];
+  const { medianElo, primeThresholdElo, tiltThresholdElo, prime, middle, tilt } =
+    partitionRelativeStrengthTiers(contributions);
+
+  const baseMeta = {
+    id: profile.id,
+    playerName: profile.playerName,
+    pgnElo: profile.pgnElo,
+  };
+
+  return {
+    totalGames: profile.gamesCount,
+    baseProfile: profile,
+    medianElo,
+    primeThresholdElo,
+    tiltThresholdElo,
+    primeContributions: prime,
+    middleContributions: middle,
+    tiltContributions: tilt,
+    primeVariants: clusterStyleVariants(baseMeta, prime, 'Прайм'),
+    tiltVariants: clusterStyleVariants(baseMeta, tilt, 'Тильт'),
+  };
+}
+
+/**
+ * Resolves the effective PlayerStyleProfile + constituent games for a chosen mode ('base' | 'prime' | 'tilt' | 'custom')
+ * and optional cluster variantId or custom contributionIds.
+ */
+export function resolveProfilePlaySelection(
+  profileRaw: PlayerStyleProfile,
+  mode: ProfilePlayMode = 'base',
+  variantId?: string,
+  customContributionIds?: string[]
+): {
+  resolvedProfile: PlayerStyleProfile;
+  contributions: ProfileGameContribution[];
+  activeVariant: StyleClusterVariant | null;
+  analysis: ProfileModeAnalysis;
+} {
+  const analysis = analyzeProfileModes(profileRaw);
+  const allContribs = analysis.baseProfile.gameContributions || [];
+
+  if (mode === 'base' || allContribs.length === 0) {
+    return {
+      resolvedProfile: analysis.baseProfile,
+      contributions: allContribs,
+      activeVariant: null,
+      analysis,
+    };
+  }
+
+  if (mode === 'prime') {
+    const chosen =
+      analysis.primeVariants.find((v) => v.id === variantId) ||
+      analysis.primeVariants[0] ||
+      null;
+    if (chosen) {
+      return {
+        resolvedProfile: chosen.profile,
+        contributions: chosen.contributions,
+        activeVariant: chosen,
+        analysis,
+      };
+    }
+    return {
+      resolvedProfile: analysis.baseProfile,
+      contributions: allContribs,
+      activeVariant: null,
+      analysis,
+    };
+  }
+
+  if (mode === 'tilt') {
+    const chosen =
+      analysis.tiltVariants.find((v) => v.id === variantId) ||
+      analysis.tiltVariants[0] ||
+      null;
+    if (chosen) {
+      return {
+        resolvedProfile: chosen.profile,
+        contributions: chosen.contributions,
+        activeVariant: chosen,
+        analysis,
+      };
+    }
+    return {
+      resolvedProfile: analysis.baseProfile,
+      contributions: allContribs,
+      activeVariant: null,
+      analysis,
+    };
+  }
+
+  // mode === 'custom'
+  const selectedSet = new Set(customContributionIds || []);
+  const selected =
+    selectedSet.size > 0
+      ? allContribs.filter((c) => selectedSet.has(c.contributionId))
+      : allContribs;
+  const effectiveSubset = selected.length > 0 ? selected : allContribs;
+
+  const customProfile = rebuildProfileFromContributions(
+    {
+      id: `${analysis.baseProfile.id}-custom`,
+      playerName: analysis.baseProfile.playerName,
+      pgnElo: analysis.baseProfile.pgnElo,
+      formulaVersion: analysis.baseProfile.formulaVersion ?? CURRENT_PROFILE_FORMULA_VERSION,
+    },
+    effectiveSubset
+  );
+
+  return {
+    resolvedProfile: customProfile,
+    contributions: effectiveSubset,
+    activeVariant: null,
+    analysis,
+  };
+}
+

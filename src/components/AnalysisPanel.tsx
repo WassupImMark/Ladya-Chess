@@ -667,13 +667,13 @@ export const AnalysisPanel: React.FC<AnalysisPanelProps> = ({
                             {prof.calibratedAccuracy}%
                           </span>
                         </div>
-                        <div title="Буквальная сила игры в этой партии без привязки к рейтингу PGN">
-                          <span className="text-[var(--text-muted)]">Сила игры </span>
+                        <div title="Общая сила (потолок): какой уровень не смог бы сыграть в этих позициях сильнее">
+                          <span className="text-[var(--text-muted)]">Общая </span>
                           <span className="font-bold text-[var(--accent-primary)]">
                             ~{prof.literalElo ?? prof.estimatedElo}
                           </span>
                         </div>
-                        <div title="Реалистичный базовый уровень с учётом PGN и сопротивления (для адаптивных ботов)">
+                        <div title="Базовая сила (минимум): какой уровень справился бы с этими позициями с учётом их сложности и сопротивления соперника">
                           <span className="text-[var(--text-muted)]">База </span>
                           <span className="font-semibold text-[var(--text-secondary)]">
                             ~{prof.estimatedElo}
@@ -795,7 +795,7 @@ export const AnalysisPanel: React.FC<AnalysisPanelProps> = ({
           {whiteProfile && blackProfile && (
             <div className="px-4 py-2 border-b border-[var(--border-hairline)] bg-[var(--bg-surface-alt)] flex flex-wrap items-center justify-between gap-2 text-xs">
               <div className="flex flex-wrap items-center gap-3 font-mono-num">
-                <span title="Точность · Сила игры (буквальная) / Базовый уровень">
+                <span title="Точность · Общая сила (потолок) / Базовая сила (минимум)">
                   <span className="text-[var(--text-muted)]">Б: </span>
                   <span className="font-bold">{whiteProfile.calibratedAccuracy}%</span>{' '}
                   <span className="text-[var(--accent-primary)] font-semibold">
@@ -804,7 +804,7 @@ export const AnalysisPanel: React.FC<AnalysisPanelProps> = ({
                   <span className="text-[var(--text-muted)]"> / баз. ~{whiteProfile.estimatedElo}</span>
                 </span>
                 <span aria-hidden="true">·</span>
-                <span title="Точность · Сила игры (буквальная) / Базовый уровень">
+                <span title="Точность · Общая сила (потолок) / Базовая сила (минимум)">
                   <span className="text-[var(--text-muted)]">Ч: </span>
                   <span className="font-bold">{blackProfile.calibratedAccuracy}%</span>{' '}
                   <span className="text-[var(--accent-primary)] font-semibold">

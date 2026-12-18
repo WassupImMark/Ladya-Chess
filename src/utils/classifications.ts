@@ -1145,67 +1145,153 @@ export function baselineEloFromAccuracy(calibratedAccuracy: number): number {
 }
 
 /**
- * Estimates game performance Elo (400..2850) from calibrated precision,
- * complexity navigated, missed mates, and simple blunders, optionally anchored to PGN Elo.
+ * Estimates "Базовая сила" Elo (400..2850): answers "what minimum level could have
+ * handled these positions just as well", WITHOUT any PGN Elo anchor.
+ * Rewards accurate moves in complex positions, softens penalties for misses in extreme
+ * complexity, and factors moment-to-moment opponent resistance.
  */
 export function estimatePerformanceElo(
   moves: EvaluatedMove[],
   color: 'w' | 'b',
   calibratedAccuracy: number,
-  pgnElo?: number
+  _pgnElo?: number
 ): number {
   const playerMoves = moves.filter((m) => m.color === color);
-  if (playerMoves.length === 0) return pgnElo ?? 1200;
+  if (playerMoves.length === 0) return 1200;
+
+  const moveByPly = new Map<number, EvaluatedMove>();
+  for (const mv of moves) moveByPly.set(mv.ply, mv);
 
   const baseElo = baselineEloFromAccuracy(calibratedAccuracy);
 
-  const avgComplexity =
-    playerMoves.reduce((sum, m) => sum + m.complexity, 0) / playerMoves.length;
+  let weightedBlunderUnits = 0;
+  let weightedMissedWinUnits = 0;
+  let weightedMistakeUnits = 0;
+  let rawGrossCount = 0;
+  let rawMistakes = 0;
+  let complexAccurateScore = 0;
+  let momentResistanceScore = 0;
+  let momentGiftDiscount = 0;
 
-  const blunders = playerMoves.filter((m) => m.classification === 'blunder').length;
-  const missedWins = playerMoves.filter((m) => m.classification === 'missed_win').length;
-  const mistakes = playerMoves.filter((m) => m.classification === 'mistake').length;
   const brilliants = playerMoves.filter(
     (m) => m.classification === 'brilliant' || m.classification === 'true_brilliant'
   ).length;
   const etudes = playerMoves.filter((m) => m.classification === 'etude_brilliant').length;
-  const greats = playerMoves.filter((m) => m.classification === 'great').length;
+  const greats = playerMoves.filter(
+    (m) =>
+      m.classification === 'great' ||
+      m.classification === 'quiet_move' ||
+      m.classification === 'tactical_shot'
+  ).length;
 
-  // Missed short forced mates (<= 3 moves) strongly indicate lower tactical calculation ceiling
   let missedShortMates = 0;
   for (const m of playerMoves) {
+    // Error asymmetry: misses in tangled/tricky positions take away less minimum Elo
+    // than blunders in calm simple positions.
+    const complexityShield = Math.max(0.35, Math.min(1.1, 1 - (m.complexity - 36) / 88));
+
+    if (m.classification === 'blunder') {
+      rawGrossCount++;
+      weightedBlunderUnits += complexityShield;
+    } else if (m.classification === 'missed_win') {
+      rawGrossCount++;
+      weightedMissedWinUnits += complexityShield;
+    } else if (m.classification === 'mistake') {
+      rawMistakes++;
+      weightedMistakeUnits += complexityShield;
+    }
+
+    // Difficulty boost: good/accurate moves in hard positions raise minimum required Elo
+    if (m.winProbLoss <= 3.5 && m.complexity >= 46) {
+      const diffExcess = (m.complexity - 46) / 54; // 0..1
+      const classMult =
+        m.classification === 'true_brilliant' || m.classification === 'brilliant'
+          ? 1.65
+          : m.classification === 'etude_brilliant'
+            ? 1.5
+            : m.classification === 'great' ||
+                m.classification === 'quiet_move' ||
+                m.classification === 'tactical_shot'
+              ? 1.3
+              : 1.0;
+      complexAccurateScore += diffExcess * classMult;
+    }
+
+    // Moment-by-moment opponent pressure/strength around this ply
+    const prevOpp = moveByPly.get(m.ply - 1);
+    const nextOpp = moveByPly.get(m.ply + 1);
+    const prevOppAcc = prevOpp ? moveAccuracyFromWinLoss(prevOpp.winProbLoss) : null;
+    const nextOppAcc = nextOpp ? moveAccuracyFromWinLoss(nextOpp.winProbLoss) : null;
+
+    const contested = m.winProbBefore >= 20 && m.winProbBefore <= 80;
+    if (contested && m.winProbLoss <= 4) {
+      const oppStrongBefore = prevOppAcc !== null && prevOppAcc >= 88 && m.complexity >= 38;
+      const oppStrongAfter = nextOppAcc !== null && nextOppAcc >= 88 && m.complexity >= 38;
+      if (oppStrongBefore || oppStrongAfter) {
+        const sharpness = 0.6 + (m.complexity / 100) * 0.8;
+        momentResistanceScore += (oppStrongBefore && oppStrongAfter ? 1.25 : 0.75) * sharpness;
+      }
+    }
+
+    if (
+      prevOpp &&
+      prevOpp.winProbLoss >= 18 &&
+      prevOpp.complexity < 40 &&
+      m.winProbLoss <= 3 &&
+      m.complexity < 42
+    ) {
+      momentGiftDiscount += 0.5;
+    }
+
     if (m.mateBefore !== null) {
       const moverMateBefore = color === 'w' ? m.mateBefore : -m.mateBefore;
-      const moverMateAfter = m.mateAfter !== null ? (color === 'w' ? m.mateAfter : -m.mateAfter) : null;
-      if (moverMateBefore > 0 && moverMateBefore <= 3 && (moverMateAfter === null || moverMateAfter <= 0)) {
-        missedShortMates++;
+      const moverMateAfter =
+        m.mateAfter !== null ? (color === 'w' ? m.mateAfter : -m.mateAfter) : null;
+      if (
+        moverMateBefore > 0 &&
+        moverMateBefore <= 3 &&
+        (moverMateAfter === null || moverMateAfter <= 0)
+      ) {
+        missedShortMates += m.complexity >= 65 ? 0.65 : 1;
       }
     }
   }
 
-  const errorRate = (blunders + missedWins + mistakes * 0.45) / Math.max(1, playerMoves.length);
-  const cleanFactor = Math.max(0.25, 1 - errorRate * 4.5);
+  const moveCount = Math.max(1, playerMoves.length);
+  const errorRate =
+    (weightedBlunderUnits + weightedMissedWinUnits + weightedMistakeUnits * 0.42) / moveCount;
+  const cleanFactor = Math.max(0.28, 1 - errorRate * 4.2);
 
-  const complexityBonus = (avgComplexity - 44) * 3.4 * cleanFactor;
+  const avgComplexity =
+    playerMoves.reduce((sum, m) => sum + m.complexity, 0) / moveCount;
+
+  const complexityBoost =
+    ((avgComplexity - 42) * 3.0 + Math.min(180, (complexAccurateScore / moveCount) * 420)) *
+    cleanFactor;
+
+  const momentOpponentAdj =
+    Math.min(145, (momentResistanceScore / moveCount) * 310) * cleanFactor -
+    Math.min(75, (momentGiftDiscount / moveCount) * 140);
+
   const tacticalAdj =
-    (brilliants * 50 + etudes * 40 + greats * 18) * cleanFactor -
-    blunders * 115 -
-    missedWins * 95 -
-    mistakes * 28 -
-    missedShortMates * 80;
+    (brilliants * 46 + etudes * 36 + greats * 16) * cleanFactor -
+    weightedBlunderUnits * 112 -
+    weightedMissedWinUnits * 92 -
+    weightedMistakeUnits * 26 -
+    missedShortMates * 78;
 
-  let rawElo = baseElo + complexityBonus + tacticalAdj;
+  let rawElo = baseElo + complexityBoost + momentOpponentAdj + tacticalAdj;
 
-  // Soft ceiling when multiple gross errors or missed wins occurred
-  if (blunders + missedWins >= 2) {
-    rawElo = Math.min(rawElo, 1380 - Math.min(450, (blunders + missedWins - 2) * 140));
-  } else if (blunders + missedWins === 1 && mistakes >= 2) {
-    rawElo = Math.min(rawElo, 1620);
-  }
-
-  // If real PGN Elo is known, prevent absurd >650 Elo hallucination while preserving game performance signal
-  if (pgnElo && Number.isFinite(pgnElo) && pgnElo >= 300) {
-    rawElo = rawElo * 0.55 + pgnElo * 0.45;
+  // Soft floor/ceiling when multiple calm-position gross errors occurred
+  const effectiveGross = weightedBlunderUnits + weightedMissedWinUnits;
+  if (effectiveGross >= 2) {
+    const complexRelief = rawGrossCount > effectiveGross ? (rawGrossCount - effectiveGross) * 90 : 0;
+    rawElo = Math.min(
+      rawElo,
+      1420 + complexRelief - Math.min(460, (effectiveGross - 2) * 145)
+    );
+  } else if (effectiveGross >= 0.85 && rawMistakes >= 2) {
+    rawElo = Math.min(rawElo, 1660);
   }
 
   const clamped = Math.max(400, Math.min(2850, rawElo));
@@ -1213,9 +1299,9 @@ export function estimatePerformanceElo(
 }
 
 /**
- * Estimates literal "Сила игры" Elo (400..2850) strictly from move accuracy, complexity,
- * tactical finds (including etude brilliants), and user's own errors — WITHOUT PGN Elo anchor
- * or opponent-rating deflation.
+ * Estimates "Общая сила" Elo (400..2850): answers "what rating level could not have played
+ * stronger in this game", strictly from move precision, peak complexity navigated,
+ * tactical finds, and own errors — WITHOUT PGN Elo anchor.
  */
 export function estimateLiteralPerformanceElo(
   moves: EvaluatedMove[],
@@ -1227,8 +1313,11 @@ export function estimateLiteralPerformanceElo(
 
   const baseElo = baselineEloFromAccuracy(purePrecisionAccuracy);
 
+  const sortedComplexities = playerMoves.map((m) => m.complexity).sort((a, b) => a - b);
   const avgComplexity =
-    playerMoves.reduce((sum, m) => sum + m.complexity, 0) / playerMoves.length;
+    sortedComplexities.reduce((sum, c) => sum + c, 0) / sortedComplexities.length;
+  const topQuartileComp =
+    sortedComplexities[Math.min(sortedComplexities.length - 1, Math.floor(sortedComplexities.length * 0.75))];
 
   const blunders = playerMoves.filter((m) => m.classification === 'blunder').length;
   const missedWins = playerMoves.filter((m) => m.classification === 'missed_win').length;
@@ -1256,23 +1345,24 @@ export function estimateLiteralPerformanceElo(
   }
 
   const errorRate = (blunders + missedWins + mistakes * 0.45) / Math.max(1, playerMoves.length);
-  const cleanFactor = Math.max(0.25, 1 - errorRate * 4.2);
+  const cleanFactor = Math.max(0.28, 1 - errorRate * 4.0);
 
-  const complexityBonus = (avgComplexity - 40) * 3.6 * cleanFactor;
+  const complexityBonus =
+    ((avgComplexity - 38) * 3.4 + Math.max(0, topQuartileComp - 52) * 1.9) * cleanFactor;
   const tacticalAdj =
-    (brilliants * 55 + etudes * 45 + tacticalShots * 18) * cleanFactor -
-    blunders * 120 -
-    missedWins * 95 -
-    mistakes * 30 -
-    missedShortMates * 85;
+    (brilliants * 60 + etudes * 48 + tacticalShots * 20) * cleanFactor -
+    blunders * 112 -
+    missedWins * 90 -
+    mistakes * 26 -
+    missedShortMates * 82;
 
   let literalElo = baseElo + complexityBonus + tacticalAdj;
 
   // Keep realistic guardrails when player actually commits gross errors
   if (blunders + missedWins >= 2) {
-    literalElo = Math.min(literalElo, 1420 - Math.min(450, (blunders + missedWins - 2) * 140));
+    literalElo = Math.min(literalElo, 1480 - Math.min(440, (blunders + missedWins - 2) * 135));
   } else if (blunders + missedWins === 1 && mistakes >= 2) {
-    literalElo = Math.min(literalElo, 1680);
+    literalElo = Math.min(literalElo, 1740);
   }
 
   const clamped = Math.max(400, Math.min(2850, literalElo));
@@ -1280,12 +1370,13 @@ export function estimateLiteralPerformanceElo(
 }
 
 /**
- * Computes raw accuracy, pure precision accuracy (for literal Elo), and opponent-calibrated accuracy.
+ * Computes raw accuracy, pure precision accuracy (for Общая сила), and complexity/moment-calibrated
+ * accuracy (for Базовая сила) WITHOUT using PGN ratings.
  */
 export function computeCalibratedAccuracies(
   moves: EvaluatedMove[],
   color: 'w' | 'b',
-  pgnOpponentElo?: number
+  _pgnOpponentElo?: number
 ): {
   rawAccuracy: number;
   calibratedAccuracy: number;
@@ -1304,12 +1395,24 @@ export function computeCalibratedAccuracies(
     };
   }
 
+  const moveByPly = new Map<number, EvaluatedMove>();
+  for (const mv of moves) moveByPly.set(mv.ply, mv);
+
   const rawList = playerMoves.map((m) => moveAccuracyFromWinLoss(m.winProbLoss));
   const rawAccuracy = rawList.reduce((a, b) => a + b, 0) / rawList.length;
 
-  const oppList = opponentMoves.map((m) => moveAccuracyFromWinLoss(m.winProbLoss));
+  // Compute opponent accuracy emphasizing contested / non-trivial moments rather than only raw average
+  let oppWeightedSum = 0;
+  let oppWeightSum = 0;
+  for (const om of opponentMoves) {
+    const oAcc = moveAccuracyFromWinLoss(om.winProbLoss);
+    const decided = om.winProbBefore >= 92 || om.winProbBefore <= 8;
+    const w = decided ? 0.35 : 0.7 + (om.complexity / 100) * 0.7;
+    oppWeightedSum += oAcc * w;
+    oppWeightSum += w;
+  }
   const opponentAccuracyAvg =
-    oppList.length > 0 ? oppList.reduce((a, b) => a + b, 0) / oppList.length : 80;
+    oppWeightSum > 0 ? oppWeightedSum / oppWeightSum : 80;
 
   let weightedSum = 0;
   let weightTotal = 0;
@@ -1318,26 +1421,42 @@ export function computeCalibratedAccuracies(
 
   for (let i = 0; i < playerMoves.length; i++) {
     const m = playerMoves[i];
-    const acc = moveAccuracyFromWinLoss(m.winProbLoss);
+    const baseAcc = moveAccuracyFromWinLoss(m.winProbLoss);
 
-    // Check if this move was an obvious recapture onto the same square
-    const prevAll = moves.find((pm) => pm.ply === m.ply - 1);
+    const prevAll = moveByPly.get(m.ply - 1);
+    const nextAll = moveByPly.get(m.ply + 1);
     const isObviousRecapture = Boolean(
       prevAll && prevAll.to === m.to && prevAll.san.includes('x') && m.san.includes('x')
     );
 
     const alreadyDecided = m.winProbBefore >= 90 || m.winProbBefore <= 10;
     const isHeavyBlunder = m.classification === 'blunder' || m.classification === 'missed_win';
+    const isError =
+      isHeavyBlunder || m.classification === 'mistake' || m.classification === 'inaccuracy';
     const isBrilliantClass =
       m.classification === 'true_brilliant' ||
       m.classification === 'brilliant' ||
       m.classification === 'etude_brilliant';
 
-    let weight = 0.6 + (m.complexity / 100) * 0.95;
-    let pureWeight = 0.7 + (m.complexity / 100) * 0.75;
+    // Complexity-asymmetric effective move score for Базовая сила:
+    // strong moves in difficult positions earn a boost; errors in extreme complexity lose slightly less weight.
+    let effectiveAcc = baseAcc;
+    if (!isError && m.winProbLoss <= 3.5 && m.complexity >= 46 && !alreadyDecided) {
+      effectiveAcc = Math.min(100, effectiveAcc + Math.min(4.5, (m.complexity - 46) * 0.09));
+    }
+    if (prevAll && !alreadyDecided) {
+      const prevOppAcc = moveAccuracyFromWinLoss(prevAll.winProbLoss);
+      const nextOppAcc = nextAll ? moveAccuracyFromWinLoss(nextAll.winProbLoss) : 80;
+      if (prevOppAcc >= 89 && nextOppAcc >= 85 && m.complexity >= 42 && m.winProbLoss <= 3.5) {
+        effectiveAcc = Math.min(100, effectiveAcc + 2.0);
+      }
+    }
+
+    let weight = 0.65 + (m.complexity / 100) * 0.95;
+    let pureWeight = 0.7 + (m.complexity / 100) * 0.8;
 
     if (alreadyDecided && !isHeavyBlunder) {
-      weight *= isBrilliantClass ? 0.65 : 0.22; // Pushing passed pawns at -40 eval shouldn't inflate baseline accuracy
+      weight *= isBrilliantClass ? 0.65 : 0.22;
       pureWeight *= isBrilliantClass ? 1.15 : 0.45;
     } else if (isObviousRecapture && !isHeavyBlunder) {
       weight *= 0.45;
@@ -1348,16 +1467,23 @@ export function computeCalibratedAccuracies(
       pureWeight *= 0.65;
     }
     if (isBrilliantClass) {
-      pureWeight = Math.max(pureWeight, 1.2);
+      weight = Math.max(weight, 1.3);
+      pureWeight = Math.max(pureWeight, 1.3);
     }
-    if (isHeavyBlunder) {
-      weight = Math.max(weight, 1.35);
-      pureWeight = Math.max(pureWeight, 1.35);
+    if (isError) {
+      // Errors in calm positions hurt minimum Elo more than errors in chaotic 75+ complexity positions
+      const complexityShield = Math.max(0.45, Math.min(1.2, 1.05 - (m.complexity - 36) / 90));
+      if (isHeavyBlunder) {
+        weight = Math.max(0.75, 1.45 * complexityShield);
+        pureWeight = Math.max(pureWeight, 1.35);
+      } else {
+        weight *= complexityShield;
+      }
     }
 
-    weightedSum += acc * weight;
+    weightedSum += effectiveAcc * weight;
     weightTotal += weight;
-    pureWeightedSum += acc * pureWeight;
+    pureWeightedSum += baseAcc * pureWeight;
     pureWeightTotal += pureWeight;
   }
 
@@ -1367,18 +1493,16 @@ export function computeCalibratedAccuracies(
     Math.max(0, Math.min(100, rawAccuracy * 0.35 + pureWeighted * 0.65)).toFixed(1)
   );
 
-  const oppBlunders = opponentMoves.filter(
-    (m) => m.classification === 'blunder' || m.classification === 'missed_win'
+  // Board-observed opponent blunder rate only (no PGN Elo deduction)
+  const calmOppBlunders = opponentMoves.filter(
+    (m) =>
+      (m.classification === 'blunder' || m.classification === 'missed_win') &&
+      m.complexity < 52
   ).length;
-  const oppWeaknessByElo =
-    pgnOpponentElo && pgnOpponentElo < 1400 ? Math.min(8, ((1400 - pgnOpponentElo) / 100) * 0.9) : 0;
 
-  if (opponentAccuracyAvg < 78 || oppBlunders >= 2 || oppWeaknessByElo > 0) {
-    const weaknessGap = Math.max(0, 78 - opponentAccuracyAvg);
-    const blunderFactor = Math.min(
-      11,
-      oppBlunders * 1.55 + weaknessGap * 0.28 + oppWeaknessByElo * 0.65
-    );
+  if (opponentAccuracyAvg < 76 || calmOppBlunders >= 2) {
+    const weaknessGap = Math.max(0, 76 - opponentAccuracyAvg);
+    const blunderFactor = Math.min(9.5, calmOppBlunders * 1.45 + weaknessGap * 0.25);
     if (calibrated > 68) {
       calibrated = calibrated - blunderFactor * Math.min(1, (calibrated - 65) / 22);
     }

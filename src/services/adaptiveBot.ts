@@ -5,6 +5,8 @@ import {
   EngineLine,
   EvaluatedMove,
   PlayerStyleProfile,
+  ProfileGameContribution,
+  ProfilePlayMode,
   TraitKey,
 } from '../types/chess';
 import {
@@ -18,6 +20,7 @@ import {
   computeHumanityScore,
   EVENT_BASED_TRAITS,
   getEloBaselineTraits,
+  resolveProfilePlaySelection,
 } from '../utils/styleEngine';
 import { queryOpeningExplorer, queryPlayerOpeningMemory } from './databaseApi';
 import { stockfishService } from './stockfishService';
@@ -41,10 +44,15 @@ export interface ResolvedBotContext {
   effectiveTargetAccuracy: number;
   styleOffset: number;
   effectiveElo: number;
+  literalElo: number;
   humanityScore: number;
   currContextWeight: number;
   pgnEloUsed?: number;
   label: string;
+  mode: ProfilePlayMode;
+  variantLabel?: string;
+  variantContributions: ProfileGameContribution[];
+  resolvedProfile?: PlayerStyleProfile;
 }
 
 function clamp(v: number, min: number, max: number): number {
@@ -132,11 +140,21 @@ export function resolveBotTraits(
   }
 ): ResolvedBotContext {
   const profileId = side === 'w' ? botConfig.whiteProfileId : botConfig.blackProfileId;
+  const profileMode: ProfilePlayMode =
+    (side === 'w' ? botConfig.whiteProfileMode : botConfig.blackProfileMode) ?? 'base';
+  const variantId = side === 'w' ? botConfig.whiteVariantId : botConfig.blackVariantId;
+  const customContributionIds =
+    side === 'w' ? botConfig.whiteCustomContributionIds : botConfig.blackCustomContributionIds;
+
   const manualTraits = side === 'w' ? botConfig.customWhiteTraits : botConfig.customBlackTraits;
   const targetAcc = side === 'w' ? botConfig.whiteTargetAccuracy : botConfig.blackTargetAccuracy;
 
-  const found = profileId !== 'custom' ? profiles.find((p) => p.id === profileId) : undefined;
-  const pgnElo = options?.pgnElo ?? found?.pgnElo;
+  const rawFound = profileId !== 'custom' ? profiles.find((p) => p.id === profileId) : undefined;
+  const selection = rawFound
+    ? resolveProfilePlaySelection(rawFound, profileMode, variantId, customContributionIds)
+    : null;
+  const found = selection ? selection.resolvedProfile : undefined;
+  const pgnElo = botConfig.usePgnEloCap ? (options?.pgnElo ?? found?.pgnElo) : undefined;
 
   // Dynamic current game context up to 45% + saved profile (protecting rare event-based traits)
   const priorMoves = options?.evaluatedMovesBeforeTakeover ?? [];
@@ -149,16 +167,14 @@ export function resolveBotTraits(
     ? buildPlayerStyleProfile(
         found?.playerName || (side === 'w' ? 'Белые в партии' : 'Чёрные в партии'),
         priorMoves,
-        side,
-        undefined,
-        pgnElo,
-        options?.opponentPgnElo
+        side
       )
     : null;
 
-  // Determine Elo anchor
+  // Performance-driven Elo anchor (no PGN distortion unless legacy toggle explicitly enabled)
   const manualElo = baselineEloFromAccuracy(targetAcc);
   const savedPerfElo = found ? found.estimatedElo : manualElo;
+  const savedLiteralElo = found ? (found.literalElo ?? found.estimatedElo) : manualElo;
   const blendedPerfElo = liveSubProfile
     ? liveSubProfile.estimatedElo * currContextWeight + savedPerfElo * savedWeight
     : savedPerfElo;
@@ -171,6 +187,17 @@ export function resolveBotTraits(
     effectiveElo = manualElo;
   }
   effectiveElo = Math.round(clamp(effectiveElo, 400, 2850) / 10) * 10;
+
+  const literalElo = Math.round(
+    clamp(
+      liveSubProfile
+        ? (liveSubProfile.literalElo ?? liveSubProfile.estimatedElo) * currContextWeight +
+            savedLiteralElo * savedWeight
+        : savedLiteralElo,
+      effectiveElo,
+      2850
+    ) / 10
+  ) * 10;
 
   // Missing traits (0/3 samples) inherit Elo-calibrated baseline rather than flat 50 / GM defaults
   const eloBaseline = getEloBaselineTraits(effectiveElo);
@@ -185,7 +212,6 @@ export function resolveBotTraits(
 
     if (liveTraitVal !== null && currContextWeight > 0) {
       if (EVENT_BASED_TRAITS.has(k)) {
-        // Rare tactical/sacrificial/endgame/defensive events require real samples before blending, max 25%
         const hasRealSamples =
           liveMetric && liveMetric.samples >= Math.max(2, liveMetric.minSamples);
         const evWeight = hasRealSamples ? Math.min(0.25, currContextWeight) : 0;
@@ -200,6 +226,7 @@ export function resolveBotTraits(
     }
   }
 
+  // Closest-to-original accuracy: drive directly from resolved profile's calibratedAccuracy
   let baseAccuracy = found ? found.calibratedAccuracy : targetAcc;
   if (liveSubProfile && currContextWeight > 0) {
     baseAccuracy = Number(
@@ -220,10 +247,7 @@ export function resolveBotTraits(
     styleOffset = Number(Math.min(8, 2 + energy).toFixed(1));
   }
 
-  // Disable artificial precision boost for low-Elo players (<1450 Elo) so 600 Elo doesn't jump to 1400+
-  const compensationFactor = botConfig.usePgnEloCap
-    ? clamp((effectiveElo - 1450) / 650, 0, 1)
-    : 1;
+  const compensationFactor = clamp((effectiveElo - 1350) / 650, 0, 1);
   const appliedOffset = botConfig.compensateStylePenalty
     ? Number((styleOffset * compensationFactor).toFixed(1))
     : 0;
@@ -235,16 +259,38 @@ export function resolveBotTraits(
     resolvedTraits.blunderComplexity
   );
 
+  const modeTag =
+    profileMode === 'prime'
+      ? selection?.activeVariant?.id && selection.activeVariant.id !== 'unified'
+        ? `Прайм · ${selection.activeVariant.profile.title}`
+        : 'Прайм'
+      : profileMode === 'tilt'
+        ? selection?.activeVariant?.id && selection.activeVariant.id !== 'unified'
+          ? `Тильт · ${selection.activeVariant.profile.title}`
+          : 'Тильт'
+        : profileMode === 'custom'
+          ? `Свой выбор (${selection?.contributions.length ?? 0})`
+          : undefined;
+
   return {
     traits: resolvedTraits,
     baseAccuracy,
     effectiveTargetAccuracy,
     styleOffset: appliedOffset,
     effectiveElo,
+    literalElo,
     humanityScore,
     currContextWeight,
     pgnEloUsed: pgnElo,
-    label: found ? found.playerName : 'Пользовательский профиль',
+    label: rawFound
+      ? modeTag
+        ? `${rawFound.playerName} (${modeTag})`
+        : rawFound.playerName
+      : 'Пользовательский профиль',
+    mode: profileMode,
+    variantLabel: modeTag,
+    variantContributions: selection?.contributions ?? [],
+    resolvedProfile: found,
   };
 }
 
@@ -652,17 +698,17 @@ export async function chooseAdaptiveBotMove(params: {
   const bestMateMoves = bestHasForcedMate && engineLines[0].mate !== null ? Math.abs(engineLines[0].mate) : null;
   const maxSpotMateDepth = maxSpotMateDepthForElo(effectiveElo);
 
-  // Base Win% error tolerance derived from Elo + target accuracy (tightened sharply >= 2200 Elo)
+  // Closest-to-original accuracy error budget blending performance Elo + calibrated accuracy
   const highEloFactor = clamp((effectiveElo - 2100) / 550, 0, 1);
-  const eloRatio = clamp((2450 - effectiveElo) / 2000, 0, 1); // ~0.95 at 550 Elo -> 0 at 2450 Elo
+  const eloRatio = clamp((2450 - effectiveElo) / 2000, 0, 1);
   const eloTolerance =
     highEloFactor > 0
       ? 0.35 + (1 - highEloFactor) * 0.65
-      : 0.9 + Math.pow(eloRatio, 1.25) * 18.5;
-  const accTolerance = Math.max(0.3, (100 - effectiveTargetAccuracy) * (0.45 - highEloFactor * 0.18));
+      : 0.85 + Math.pow(eloRatio, 1.25) * 16.5;
+  const accTolerance = Math.max(0.28, (100 - effectiveTargetAccuracy) * (0.44 - highEloFactor * 0.16));
   let allowedLoss = botConfig.usePgnEloCap
-    ? eloTolerance * 0.72 + accTolerance * 0.28
-    : accTolerance;
+    ? eloTolerance * 0.7 + accTolerance * 0.3
+    : eloTolerance * 0.32 + accTolerance * 0.68;
 
   const composure = traits.complexityComposure ?? 50;
   const blunderComplexity = traits.blunderComplexity ?? 55;

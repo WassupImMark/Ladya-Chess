@@ -134,6 +134,8 @@ export interface PhaseAccuracies {
   endgame: number | null;
 }
 
+export type ProfilePlayMode = 'base' | 'prime' | 'tilt' | 'custom';
+
 export interface ProfileGameContribution {
   contributionId: string;
   sourceGameId?: string;
@@ -147,6 +149,7 @@ export interface ProfileGameContribution {
   opponentAccuracyAvg: number;
   estimatedElo: number;
   literalElo?: number;
+  formulaVersion?: number;
   phaseAccuracies: PhaseAccuracies;
   traits: Record<TraitKey, TraitMetric>;
   moveCounts: Record<MoveClass, number>;
@@ -197,6 +200,10 @@ export interface PlayerStyleProfile {
   gameContributions?: ProfileGameContribution[];
   /** Aggregate of pre-update multi-game data when migrating legacy cumulative profiles */
   legacyAggregate?: ProfileLegacyAggregate;
+  /** Formula version used when building/updating this profile (v2+ = no PGN Elo anchor) */
+  formulaVersion?: number;
+  /** True if user dismissed legacy formula conflict notice without recalculating */
+  conflictDismissed?: boolean;
 }
 
 export interface BotConfig {
@@ -204,12 +211,21 @@ export interface BotConfig {
   enabledBlack: boolean;
   whiteProfileId: string | 'custom';
   blackProfileId: string | 'custom';
+  /** Active play mode for saved profile ('base' | 'prime' | 'tilt' | 'custom') */
+  whiteProfileMode?: ProfilePlayMode;
+  blackProfileMode?: ProfilePlayMode;
+  /** Selected style-cluster variant inside Prime/Tilt ('unified' or cluster id) */
+  whiteVariantId?: string;
+  blackVariantId?: string;
+  /** Selected contribution IDs when profile mode is 'custom' */
+  whiteCustomContributionIds?: string[];
+  blackCustomContributionIds?: string[];
   customWhiteTraits: Record<TraitKey, number>;
   customBlackTraits: Record<TraitKey, number>;
   whiteTargetAccuracy: number;
   blackTargetAccuracy: number;
   compensateStylePenalty: boolean;
-  /** Anchor strength ceiling to PGN Elo + profile and soften long mate nets */
+  /** Optional legacy PGN Elo clamp (disabled by default; performance Elo drives bot strength) */
   usePgnEloCap: boolean;
   /** Blend 70% current game up to takeover ply + 30% saved profile */
   useDynamicContextBlend: boolean;

@@ -25,6 +25,7 @@ import {
   EngineLine,
   EvaluatedMove,
   PlayerStyleProfile,
+  ProfilePlayMode,
   SavedGameRecord,
   SavedSideBranch,
   TraitKey,
@@ -52,7 +53,9 @@ import { chooseAdaptiveBotMove } from './services/adaptiveBot';
 import {
   addContributionToProfile,
   buildPlayerStyleProfile,
+  dismissProfileConflict,
   rebuildProfileFromContributions,
+  recalculateProfileFromHistory,
   removeContributionFromProfile,
 } from './utils/styleEngine';
 import { classifyEvaluatedMove, computePositionComplexity } from './utils/classifications';
@@ -230,7 +233,7 @@ export default function App() {
     whiteTargetAccuracy: 82,
     blackTargetAccuracy: 82,
     compensateStylePenalty: true,
-    usePgnEloCap: true,
+    usePgnEloCap: false,
     useDynamicContextBlend: true,
     enableOverconfidence: true,
     enableTunnelVision: true,
@@ -1264,6 +1267,26 @@ export default function App() {
     });
   };
 
+  const handleRecalculateProfileFromHistory = (id: string) => {
+    setSavedProfiles((prev) => {
+      const next = prev.map((p) => {
+        if (p.id !== id) return p;
+        const { profile: updated } = recalculateProfileFromHistory(p, savedGames);
+        return updated;
+      });
+      saveProfiles(next);
+      return next;
+    });
+  };
+
+  const handleDismissProfileConflict = (id: string) => {
+    setSavedProfiles((prev) => {
+      const next = prev.map((p) => (p.id === id ? dismissProfileConflict(p) : p));
+      saveProfiles(next);
+      return next;
+    });
+  };
+
   const handleUpdateSavedGameMeta = (
     id: string,
     patch: {
@@ -1606,25 +1629,44 @@ export default function App() {
     }
   };
 
-  const handleUseProfileInBot = (profile: PlayerStyleProfile, side: 'w' | 'b') => {
+  const handleUseProfileInBot = (
+    profile: PlayerStyleProfile,
+    side: 'w' | 'b',
+    options?: {
+      mode?: ProfilePlayMode;
+      variantId?: string;
+      customContributionIds?: string[];
+      resolvedAccuracy?: number;
+    }
+  ) => {
     const resolvedId =
       profile.id === currentWhiteProfile?.id
         ? '__curr_white__'
         : profile.id === currentBlackProfile?.id
           ? '__curr_black__'
           : profile.id;
+    const acc = options?.resolvedAccuracy ?? Math.round(profile.calibratedAccuracy);
+    const mode = options?.mode ?? 'base';
+    const variantId = options?.variantId ?? 'unified';
+    const customIds = options?.customContributionIds;
 
     setBotConfig((prev) =>
       side === 'w'
         ? {
             ...prev,
             whiteProfileId: resolvedId,
-            whiteTargetAccuracy: Math.round(profile.calibratedAccuracy),
+            whiteProfileMode: mode,
+            whiteVariantId: variantId,
+            whiteCustomContributionIds: customIds ?? prev.whiteCustomContributionIds,
+            whiteTargetAccuracy: acc,
           }
         : {
             ...prev,
             blackProfileId: resolvedId,
-            blackTargetAccuracy: Math.round(profile.calibratedAccuracy),
+            blackProfileMode: mode,
+            blackVariantId: variantId,
+            blackCustomContributionIds: customIds ?? prev.blackCustomContributionIds,
+            blackTargetAccuracy: acc,
           }
     );
     setActiveTab('bots');
@@ -2215,6 +2257,8 @@ export default function App() {
                 onSaveProfileCumulative={handleSaveProfileCumulative}
                 onDeleteSavedProfile={handleDeleteSavedProfile}
                 onDeleteContribution={handleDeleteProfileContribution}
+                onRecalculateProfileFromHistory={handleRecalculateProfileFromHistory}
+                onDismissProfileConflict={handleDismissProfileConflict}
                 onRenameProfile={handleRenameProfile}
                 onUseInBot={handleUseProfileInBot}
               />
@@ -2241,6 +2285,8 @@ export default function App() {
                 onStopBots={() =>
                   setBotConfig((b) => ({ ...b, enabledWhite: false, enabledBlack: false }))
                 }
+                onRecalculateProfileFromHistory={handleRecalculateProfileFromHistory}
+                onDismissProfileConflict={handleDismissProfileConflict}
               />
             )}
 
